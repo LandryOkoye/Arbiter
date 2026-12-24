@@ -1,0 +1,521 @@
+#![no_std]
+
+use arbiter_common::{
+    extend_instance_ttl, extend_persistent_ttl, extend_temp_ttl, ArbiterError, ComplianceMode,
+    IntentSummary, NavSnapshot, PolicyCheckResult,
+};
+use soroban_sdk::{contract, contractevent, contractimpl, contracttype, Address, BytesN, Env, String, Vec};
+
+#[contracttype]
+#[derive(Clone)]
+pub struct PolicyConfig {
+    pub owner: Address,
+    pub max_exposure_per_asset_7d: i128,
+    pub max_trade_size_7d: i128,
+    pub daily_volume_cap_7d: i128,
+    pub max_slippage_bps: u32,
+    pub max_peg_drift_bps: u32,
+    pub max_oracle_age_sec: u64,
+    pub hitl_threshold_7d: i128,
+    pub approved_venues: Vec<String>,
+    pub approved_issuers: Vec<String>,
+    pub approved_chains: Vec<String>,
+    pub compliance_mode: ComplianceMode,
+    pub paused: bool,
+    pub updated_at_sec: u64,
+}
+
+#[contracttype]
+#[derive(Clone)]
+pub struct DailyVolume {
+    pub window_start_sec: u64,
+    pub spent_7d: i128,
+}
+
+#[contracttype]
+#[derive(Clone)]
+pub enum PolicyDataKey {
+    Admin,
+    Coordinator,
+    Policy(Address),
+    Exposure(Address, String),
+    DailyVol(Address),
+    DelegatedAgent(Address, Address), // (owner, agent) -> expires_at_sec
+    HitlApproval(BytesN<32>),         // Temporary: intent_id -> approved bool
+}
+
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct PolicyUpdatedEvent {
+    #[topic]
+    pub owner: Address,
+    pub max_trade_size_7d: i128,
+    pub hitl_threshold_7d: i128,
+    pub compliance_mode: ComplianceMode,
+}
+
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct HitlApprovedEvent {
+    #[topic]
+    pub owner: Address,
+    #[topic]
+    pub intent_id: BytesN<32>,
+}
+
+#[contract]
+pub struct PolicyPassportContract;
+
+fn contains_str(list: &Vec<String>, item: &String) -> bool {
+    if list.is_empty() {
+        return true;
+    }
+    for v in list.iter() {
+        if v == *item {
+            return true;
+        }
+    }
+    false
+}
+
+#[contractimpl]
+impl PolicyPassportContract {
+    pub fn init(env: Env, admin: Address, coordinator: Address) -> Result<(), ArbiterError> {
+        if env.storage().instance().has(&PolicyDataKey::Admin) {
+            return Err(ArbiterError::AlreadyInitialized);
+        }
+        admin.require_auth();
+        env.storage().instance().set(&PolicyDataKey::Admin, &admin);
+        env.storage()
+            .instance()
+            .set(&PolicyDataKey::Coordinator, &coordinator);
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    pub fn set_coordinator(env: Env, coordinator: Address) -> Result<(), ArbiterError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&PolicyDataKey::Admin)
+            .ok_or(ArbiterError::NotInitialized)?;
+        admin.require_auth();
+        env.storage()
+            .instance()
+            .set(&PolicyDataKey::Coordinator, &coordinator);
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    /// Create or update a user's reusable Policy & Risk Passport.
+    pub fn set_policy(env: Env, owner: Address, mut config: PolicyConfig) -> Result<(), ArbiterError> {
+        owner.require_auth();
+        config.owner = owner.clone();
+        config.updated_at_sec = env.ledger().timestamp();
+
+        let key = PolicyDataKey::Policy(owner.clone());
+        env.storage().persistent().set(&key, &config);
+        extend_persistent_ttl(&env, &key);
+        extend_instance_ttl(&env);
+
+        PolicyUpdatedEvent {
+            owner,
+            max_trade_size_7d: config.max_trade_size_7d,
+            hitl_threshold_7d: config.hitl_threshold_7d,
+            compliance_mode: config.compliance_mode,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    pub fn get_policy(env: Env, owner: Address) -> Option<PolicyConfig> {
+        let key = PolicyDataKey::Policy(owner);
+        env.storage().persistent().get(&key)
+    }
+
+    /// Grant an external AI agent or bot scoped permission to act against `owner`'s passport.
+    pub fn authorize_agent(
+        env: Env,
+        owner: Address,
+        agent: Address,
+        expires_at_sec: u64,
+    ) -> Result<(), ArbiterError> {
+        owner.require_auth();
+        let key = PolicyDataKey::DelegatedAgent(owner, agent);
+        env.storage().persistent().set(&key, &expires_at_sec);
+        extend_persistent_ttl(&env, &key);
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    pub fn revoke_agent(env: Env, owner: Address, agent: Address) -> Result<(), ArbiterError> {
+        owner.require_auth();
+        let key = PolicyDataKey::DelegatedAgent(owner, agent);
+        env.storage().persistent().remove(&key);
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    pub fn is_agent_authorized(env: Env, owner: Address, agent: Address) -> bool {
+        if owner == agent {
+            return true;
+        }
+        let key = PolicyDataKey::DelegatedAgent(owner, agent);
+        if let Some(expires_at) = env.storage().persistent().get::<_, u64>(&key) {
+            return env.ledger().timestamp() <= expires_at;
+        }
+        false
+    }
+
+    /// Owner signs off on an intent exceeding `hitl_threshold_7d` (stored in Temporary storage).
+    pub fn approve_hitl(env: Env, owner: Address, intent_id: BytesN<32>) -> Result<(), ArbiterError> {
+        owner.require_auth();
+        let key = PolicyDataKey::HitlApproval(intent_id.clone());
+        env.storage().temporary().set(&key, &owner);
+        extend_temp_ttl(&env, &key);
+        extend_instance_ttl(&env);
+
+        HitlApprovedEvent { owner, intent_id }.publish(&env);
+        Ok(())
+    }
+
+    pub fn is_hitl_approved(env: Env, owner: Address, intent_id: BytesN<32>) -> bool {
+        let key = PolicyDataKey::HitlApproval(intent_id);
+        match env.storage().temporary().get::<_, Address>(&key) {
+            Some(approver) => approver == owner,
+            None => false,
+        }
+    }
+
+    /// Public read-only validation callable by Arbiter AND external AI agents/bots.
+    pub fn validate_intent(
+        env: Env,
+        owner: Address,
+        caller: Address,
+        summary: IntentSummary,
+        nav: NavSnapshot,
+    ) -> PolicyCheckResult {
+        let policy_key = PolicyDataKey::Policy(owner.clone());
+        let Some(policy) = env.storage().persistent().get::<_, PolicyConfig>(&policy_key) else {
+            return PolicyCheckResult {
+                allowed: false,
+                requires_hitl: false,
+                error_code: ArbiterError::Unauthorized as u32,
+            };
+        };
+
+        if policy.paused {
+            return PolicyCheckResult {
+                allowed: false,
+                requires_hitl: false,
+                error_code: ArbiterError::Paused as u32,
+            };
+        }
+
+        if !Self::is_agent_authorized(env.clone(), owner.clone(), caller) {
+            return PolicyCheckResult {
+                allowed: false,
+                requires_hitl: false,
+                error_code: ArbiterError::Unauthorized as u32,
+            };
+        }
+
+        if summary.amount_in_7d <= 0 {
+            return PolicyCheckResult {
+                allowed: false,
+                requires_hitl: false,
+                error_code: ArbiterError::InvalidAmount as u32,
+            };
+        }
+
+        if policy.max_trade_size_7d > 0 && summary.amount_in_7d > policy.max_trade_size_7d {
+            return PolicyCheckResult {
+                allowed: false,
+                requires_hitl: false,
+                error_code: ArbiterError::RateLimitExceeded as u32,
+            };
+        }
+
+        if summary.max_slippage_bps > policy.max_slippage_bps {
+            return PolicyCheckResult {
+                allowed: false,
+                requires_hitl: false,
+                error_code: ArbiterError::SlippageExceeded as u32,
+            };
+        }
+
+        if !contains_str(&policy.approved_chains, &summary.dest_chain) {
+            return PolicyCheckResult {
+                allowed: false,
+                requires_hitl: false,
+                error_code: ArbiterError::ChainNotSupported as u32,
+            };
+        }
+
+        if !contains_str(&policy.approved_venues, &summary.venue) {
+            return PolicyCheckResult {
+                allowed: false,
+                requires_hitl: false,
+                error_code: ArbiterError::VenueNotApproved as u32,
+            };
+        }
+
+        if !contains_str(&policy.approved_issuers, &summary.issuer) {
+            return PolicyCheckResult {
+                allowed: false,
+                requires_hitl: false,
+                error_code: ArbiterError::IssuerNotApproved as u32,
+            };
+        }
+
+        let now = env.ledger().timestamp();
+        if policy.max_oracle_age_sec > 0
+            && now.saturating_sub(nav.observed_at_sec) > policy.max_oracle_age_sec
+        {
+            return PolicyCheckResult {
+                allowed: false,
+                requires_hitl: false,
+                error_code: ArbiterError::StaleOracleSnapshot as u32,
+            };
+        }
+
+        if nav.peg_drift_bps > policy.max_peg_drift_bps {
+            return PolicyCheckResult {
+                allowed: false,
+                requires_hitl: false,
+                error_code: ArbiterError::PegDriftExceeded as u32,
+            };
+        }
+
+        // Phase 4 compliance hook (Permissioned RWAs: AUTH_REQUIRED / SEP-8)
+        if policy.compliance_mode == ComplianceMode::Permissioned && !summary.compliance_approved {
+            return PolicyCheckResult {
+                allowed: false,
+                requires_hitl: false,
+                error_code: ArbiterError::ComplianceBlocked as u32,
+            };
+        }
+
+        // Asset exposure check
+        let exp_key = PolicyDataKey::Exposure(owner.clone(), summary.asset_id);
+        let current_exp: i128 = env.storage().persistent().get(&exp_key).unwrap_or(0);
+        if policy.max_exposure_per_asset_7d > 0 {
+            let next_exp = match current_exp.checked_add(summary.amount_in_7d) {
+                Some(v) => v,
+                None => {
+                    return PolicyCheckResult {
+                        allowed: false,
+                        requires_hitl: false,
+                        error_code: ArbiterError::DecimalOverflow as u32,
+                    };
+                }
+            };
+            if next_exp > policy.max_exposure_per_asset_7d {
+                return PolicyCheckResult {
+                    allowed: false,
+                    requires_hitl: false,
+                    error_code: ArbiterError::ExposureCapExceeded as u32,
+                };
+            }
+        }
+
+        // Daily rolling volume check
+        let vol_key = PolicyDataKey::DailyVol(owner);
+        let vol: DailyVolume = env.storage().persistent().get(&vol_key).unwrap_or(DailyVolume {
+            window_start_sec: now,
+            spent_7d: 0,
+        });
+        let base_spent = if now.saturating_sub(vol.window_start_sec) >= 86_400 {
+            0
+        } else {
+            vol.spent_7d
+        };
+        if policy.daily_volume_cap_7d > 0 {
+            let next_spent = match base_spent.checked_add(summary.amount_in_7d) {
+                Some(v) => v,
+                None => {
+                    return PolicyCheckResult {
+                        allowed: false,
+                        requires_hitl: false,
+                        error_code: ArbiterError::DecimalOverflow as u32,
+                    };
+                }
+            };
+            if next_spent > policy.daily_volume_cap_7d {
+                return PolicyCheckResult {
+                    allowed: false,
+                    requires_hitl: false,
+                    error_code: ArbiterError::RateLimitExceeded as u32,
+                };
+            }
+        }
+
+        let requires_hitl =
+            policy.hitl_threshold_7d > 0 && summary.amount_in_7d >= policy.hitl_threshold_7d;
+
+        PolicyCheckResult {
+            allowed: true,
+            requires_hitl,
+            error_code: 0,
+        }
+    }
+
+    /// Coordinator-only: commit exposure and daily volume when an intent is escrowed.
+    pub fn record_commitment(
+        env: Env,
+        owner: Address,
+        asset_id: String,
+        amount_7d: i128,
+    ) -> Result<(), ArbiterError> {
+        let coordinator: Address = env
+            .storage()
+            .instance()
+            .get(&PolicyDataKey::Coordinator)
+            .ok_or(ArbiterError::NotInitialized)?;
+        coordinator.require_auth();
+
+        let exp_key = PolicyDataKey::Exposure(owner.clone(), asset_id);
+        let current_exp: i128 = env.storage().persistent().get(&exp_key).unwrap_or(0);
+        let next_exp = current_exp
+            .checked_add(amount_7d)
+            .ok_or(ArbiterError::DecimalOverflow)?;
+        env.storage().persistent().set(&exp_key, &next_exp);
+        extend_persistent_ttl(&env, &exp_key);
+
+        let now = env.ledger().timestamp();
+        let vol_key = PolicyDataKey::DailyVol(owner);
+        let mut vol: DailyVolume = env.storage().persistent().get(&vol_key).unwrap_or(DailyVolume {
+            window_start_sec: now,
+            spent_7d: 0,
+        });
+        if now.saturating_sub(vol.window_start_sec) >= 86_400 {
+            vol.window_start_sec = now;
+            vol.spent_7d = 0;
+        }
+        vol.spent_7d = vol
+            .spent_7d
+            .checked_add(amount_7d)
+            .ok_or(ArbiterError::DecimalOverflow)?;
+        env.storage().persistent().set(&vol_key, &vol);
+        extend_persistent_ttl(&env, &vol_key);
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    /// Coordinator-only: release exposure when an intent is refunded.
+    pub fn release_commitment(
+        env: Env,
+        owner: Address,
+        asset_id: String,
+        amount_7d: i128,
+    ) -> Result<(), ArbiterError> {
+        let coordinator: Address = env
+            .storage()
+            .instance()
+            .get(&PolicyDataKey::Coordinator)
+            .ok_or(ArbiterError::NotInitialized)?;
+        coordinator.require_auth();
+
+        let exp_key = PolicyDataKey::Exposure(owner, asset_id);
+        let current_exp: i128 = env.storage().persistent().get(&exp_key).unwrap_or(0);
+        let next_exp = current_exp.saturating_sub(amount_7d);
+        env.storage().persistent().set(&exp_key, &next_exp);
+        extend_persistent_ttl(&env, &exp_key);
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    pub fn bump_policy_ttl(env: Env, owner: Address) {
+        let key = PolicyDataKey::Policy(owner);
+        if env.storage().persistent().has(&key) {
+            extend_persistent_ttl(&env, &key);
+        }
+        extend_instance_ttl(&env);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::{testutils::Address as _, vec};
+
+    #[test]
+    fn test_policy_guardrails_hitl_and_compliance() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let id = env.register(PolicyPassportContract, ());
+        let client = PolicyPassportContractClient::new(&env, &id);
+
+        let admin = Address::generate(&env);
+        let coordinator = Address::generate(&env);
+        let owner = Address::generate(&env);
+        let bot = Address::generate(&env);
+
+        client.init(&admin, &coordinator);
+        client.set_policy(
+            &owner,
+            &PolicyConfig {
+                owner: owner.clone(),
+                max_exposure_per_asset_7d: 10_000_000_000,
+                max_trade_size_7d: 5_000_000_000,
+                daily_volume_cap_7d: 8_000_000_000,
+                max_slippage_bps: 100,
+                max_peg_drift_bps: 50,
+                max_oracle_age_sec: 300,
+                hitl_threshold_7d: 2_000_000_000,
+                approved_venues: vec![&env, String::from_str(&env, "uniswap-v3")],
+                approved_issuers: vec![&env, String::from_str(&env, "backed")],
+                approved_chains: vec![&env, String::from_str(&env, "base-sepolia")],
+                compliance_mode: ComplianceMode::Permissionless,
+                paused: false,
+                updated_at_sec: 0,
+            },
+        );
+
+        let summary = IntentSummary {
+            asset_id: String::from_str(&env, "bAAPL"),
+            dest_chain: String::from_str(&env, "base-sepolia"),
+            venue: String::from_str(&env, "uniswap-v3"),
+            issuer: String::from_str(&env, "backed"),
+            amount_in_7d: 3_000_000_000,
+            max_slippage_bps: 50,
+            compliance_approved: false,
+        };
+        let nav = NavSnapshot {
+            asset_id: String::from_str(&env, "bAAPL"),
+            reference_price_7d: 200_000_000,
+            spot_price_7d: 200_400_000,
+            peg_drift_bps: 20,
+            observed_at_sec: env.ledger().timestamp(),
+        };
+
+        // Unauthorized bot fails
+        let r_unauth = client.validate_intent(&owner, &bot, &summary, &nav);
+        assert!(!r_unauth.allowed);
+        assert_eq!(r_unauth.error_code, ArbiterError::Unauthorized as u32);
+
+        // Authorized bot passes with HITL required
+        client.authorize_agent(&owner, &bot, &(env.ledger().timestamp() + 3600));
+        let r_ok = client.validate_intent(&owner, &bot, &summary, &nav);
+        assert!(r_ok.allowed);
+        assert!(r_ok.requires_hitl);
+
+        // Peg drift circuit breaker triggers
+        let bad_nav = NavSnapshot {
+            peg_drift_bps: 90,
+            ..nav.clone()
+        };
+        let r_drift = client.validate_intent(&owner, &bot, &summary, &bad_nav);
+        assert!(!r_drift.allowed);
+        assert_eq!(r_drift.error_code, ArbiterError::PegDriftExceeded as u32);
+
+        // Permissioned mode blocks without compliance approval
+        let mut p = client.get_policy(&owner).unwrap();
+        p.compliance_mode = ComplianceMode::Permissioned;
+        client.set_policy(&owner, &p);
+        let r_comp = client.validate_intent(&owner, &bot, &summary, &nav);
+        assert!(!r_comp.allowed);
+        assert_eq!(r_comp.error_code, ArbiterError::ComplianceBlocked as u32);
+    }
+}
