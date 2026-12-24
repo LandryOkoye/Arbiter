@@ -1,0 +1,20 @@
+[package]
+name = "intent-escrow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+soroban-sdk.workspace = true
+arbiter-common.workspace = true
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+policy-passport = { path = "../policy-passport" }
+treasury-vault = { path = "../treasury-vault" }
+yield-adapter-mock = { path = "../yield-adapter-mock" }
+clearing-ledger = { path = "../clearing-ledger" }
+messaging-adapter = { path = "../messaging-adapter" }
