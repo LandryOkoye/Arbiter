@@ -1,0 +1,38 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+.next/
+out/
+coverage/
+*.tsbuildinfo
+
+# Rust / Soroban
+target/
+**/*.rs.bk
+.soroban/
+
+# Foundry / EVM
+contracts/evm/cache/
+contracts/evm/out/
+contracts/evm/broadcast/*/31337/
+contracts/evm/broadcast/**/dry-run/
+contracts/evm/docs/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Logs & OS
+*.log
+.DS_Store
+.idea/
+.vscode/
+.codebuddy/
+
+# Prisma generated local artifacts (keep schema & migrations tracked)
+apps/api/node_modules/.prisma/

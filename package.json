@@ -1,0 +1,39 @@
+{
+  "name": "arbiter",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Arbiter — agentic cross-chain trading terminal and clearing layer for tokenized assets (RWAs)",
+  "type": "module",
+  "packageManager": "pnpm@11.24.0",
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "11.24.0",
+      "onFail": "download"
+    }
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r --if-present build",
+    "build:packages": "pnpm --filter './packages/*' --if-present build",
+    "build:soroban": "cd contracts/soroban && stellar contract build",
+    "build:evm": "cd contracts/evm && forge build",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "test": "pnpm -r --if-present test",
+    "test:soroban": "cd contracts/soroban && cargo test",
+    "test:evm": "cd contracts/evm && forge test",
+    "check:wasm-size": "bash scripts/check-wasm-size.sh",
+    "codegen:bindings": "echo 'Run after Phase 1/2 contract deployments to regenerate packages/contracts-bindings'",
+    "lint": "pnpm -r --if-present lint",
+    "clean": "pnpm -r --if-present clean",
+    "db:up": "docker compose up -d postgres",
+    "db:down": "docker compose down"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}
