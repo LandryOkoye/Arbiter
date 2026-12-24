@@ -25,7 +25,7 @@
     "test:soroban": "cd contracts/soroban && cargo test",
     "test:evm": "cd contracts/evm && forge test",
     "check:wasm-size": "bash scripts/check-wasm-size.sh",
-    "codegen:bindings": "echo 'Run after Phase 1/2 contract deployments to regenerate packages/contracts-bindings'",
+    "codegen:bindings": "node scripts/codegen-evm-abis.mjs",
     "lint": "pnpm -r --if-present lint",
     "clean": "pnpm -r --if-present clean",
     "db:up": "docker compose up -d postgres",
