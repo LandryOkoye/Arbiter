@@ -1,0 +1,73 @@
+import { normalize7To18 } from "@arbiter/sdk";
+import type { BenchmarkRoute, DestChainKey } from "@arbiter/types";
+import { createHash } from "node:crypto";
+import { scanVenueQuotes } from "../venues/scanner.js";
+
+/**
+ * Selects the best net-execution benchmark route (factoring price impact, fees, and ETA)
+ * and outputs a deterministically hashed `BenchmarkRoute`.
+ */
+export function computeBenchmarkRoute(params: {
+  assetId: string;
+  destChain: DestChainKey;
+  amountIn7d: bigint;
+  referencePrice7d: bigint;
+  maxSlippageBps: number;
+  nowMs?: number;
+}): { bestVenue: string; route: BenchmarkRoute } {
+  const quotes = scanVenueQuotes({
+    assetId: params.assetId,
+    destChain: params.destChain,
+    amountIn7d: params.amountIn7d,
+    referencePrice7d: params.referencePrice7d,
+  });
+
+  // Net-execution score penalizes slow routes slightly (~0.05 bps per extra second).
+  const ranked = [...quotes].sort((a, b) => {
+    const scoreA = a.expectedOut7d - BigInt(Math.round(a.etaSec * 5));
+    const scoreB = b.expectedOut7d - BigInt(Math.round(b.etaSec * 5));
+    return scoreB > scoreA ? 1 : scoreB < scoreA ? -1 : 0;
+  });
+
+  const best = ranked[0];
+  if (!best) {
+    throw new Error(`No quotes available for ${params.assetId} on ${params.destChain}`);
+  }
+
+  const minOut7d = (best.expectedOut7d * BigInt(10_000 - params.maxSlippageBps)) / 10_000n;
+  const expectedOutRaw = normalize7To18(best.expectedOut7d).amount;
+  const minOutRaw = normalize7To18(minOut7d).amount;
+  const computedAtMs = params.nowMs ?? Date.now();
+
+  const routeHash =
+    "0x" +
+    createHash("sha256")
+      .update(
+        JSON.stringify({
+          assetId: params.assetId,
+          destChain: params.destChain,
+          venue: best.venue,
+          amountIn7d: params.amountIn7d.toString(),
+          expectedOut7d: best.expectedOut7d.toString(),
+          minOutRaw: minOutRaw.toString(),
+        }),
+      )
+      .digest("hex");
+
+  return {
+    bestVenue: best.venue,
+    route: {
+      routeHash,
+      capitalRail: best.capitalRail,
+      messagingRail: best.messagingRail,
+      legs: best.legs,
+      benchmarkPrice7d: params.referencePrice7d.toString(),
+      expectedOutRaw: expectedOutRaw.toString(),
+      expectedOut7d: best.expectedOut7d.toString(),
+      minOutRaw: minOutRaw.toString(),
+      totalFee7d: best.feeUsd7d.toString(),
+      totalEtaSec: best.etaSec,
+      computedAtMs,
+    },
+  };
+}

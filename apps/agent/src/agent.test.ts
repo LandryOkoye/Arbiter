@@ -1,0 +1,121 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  buildGearBPlan,
+  classifyAssetProvenance,
+  computeBenchmarkRoute,
+  evaluatePegHealth,
+  parseNaturalLanguageIntent,
+  pollCircleIrisAttestation,
+  selectAuctionWinner,
+  shouldTriggerTimeoutRefund,
+} from "./index.js";
+
+describe("Arbiter Agent & Router", () => {
+  it("classifies canonical vs wrapped vs unverified provenance", () => {
+    expect(classifyAssetProvenance("bAAPL", "base-sepolia")).toBe("CANONICAL");
+    expect(classifyAssetProvenance("bAAPL", "solana")).toBe("WRAPPED");
+    expect(classifyAssetProvenance("UNKNOWN", "base-sepolia")).toBe("UNVERIFIED");
+  });
+
+  it("detects peg drift circuit breaker breaches", () => {
+    const ok = evaluatePegHealth({
+      assetId: "bAAPL",
+      referencePrice7d: 200_000_000n,
+      spotPrice7d: 200_200_000n,
+      maxPegDriftBps: 50,
+    });
+    expect(ok.healthy).toBe(true);
+    expect(ok.snapshot.pegDriftBps).toBe(10);
+
+    const breach = evaluatePegHealth({
+      assetId: "bAAPL",
+      referencePrice7d: 200_000_000n,
+      spotPrice7d: 204_000_000n,
+      maxPegDriftBps: 50,
+    });
+    expect(breach.healthy).toBe(false);
+  });
+
+  it("computes best net-execution benchmark route (CCTP on Base Sepolia, USDT0 on non-CCTP)", () => {
+    const res = computeBenchmarkRoute({
+      assetId: "bAAPL",
+      destChain: "base-sepolia",
+      amountIn7d: 5_000_000_000n,
+      referencePrice7d: 200_000_000n,
+      maxSlippageBps: 50,
+    });
+    expect(res.route.capitalRail).toBe("CIRCLE_CCTP");
+    expect(res.route.messagingRail).toBe("AXELAR_GMP");
+    expect(BigInt(res.route.minOutRaw) < BigInt(res.route.expectedOutRaw)).toBe(true);
+  });
+
+  it("selects highest beating solver bid in Gear A or falls back to Gear B", () => {
+    const now = Date.now();
+    const fallback = selectAuctionWinner({
+      benchmarkOutRaw: 1_000_000n,
+      nowMs: now,
+      bids: [
+        {
+          bidId: "b1",
+          intentId: "0x1",
+          solver: "slow",
+          destChain: "base-sepolia",
+          promisedOutRaw: "999999",
+          promisedOut7d: "999",
+          validUntilMs: now + 10_000,
+          signature: "0xsig",
+        },
+      ],
+    });
+    expect(fallback.gear).toBe("DIRECT_ROUTE");
+
+    const win = selectAuctionWinner({
+      benchmarkOutRaw: 1_000_000n,
+      nowMs: now,
+      bids: [
+        {
+          bidId: "b2",
+          intentId: "0x1",
+          solver: "solver-alpha",
+          destChain: "base-sepolia",
+          promisedOutRaw: "1050000",
+          promisedOut7d: "1050",
+          validUntilMs: now + 10_000,
+          signature: "0xsig",
+        },
+      ],
+    });
+    expect(win.gear).toBe("SOLVER_AUCTION");
+    expect(win.winningBid?.solver).toBe("solver-alpha");
+  });
+
+  it("builds Gear B CCTP plan, polls Iris, and detects timeout", async () => {
+    const plan = buildGearBPlan(10_000_007n, `G${"A".repeat(55)}`);
+    expect(plan.cctpDomain).toBe(27);
+    expect(plan.amountIn6d).toBe("1000000");
+    expect(plan.dust7d).toBe("7");
+    expect(plan.requiresRecipientPreflight).toBe(true);
+
+    const mockFetch = vi.fn(
+      async () => new Response(JSON.stringify({ status: "complete", attestation: "0xabc" }), { status: 200 }),
+    );
+    const att = await pollCircleIrisAttestation({
+      irisApiUrl: "https://iris-api-sandbox.circle.com",
+      messageHash: "0x123",
+      fetchImpl: mockFetch,
+    });
+    expect(att.status).toBe("complete");
+    expect(shouldTriggerTimeoutRefund(1000, 2000)).toBe(true);
+  });
+
+  it("parses natural-language trade into a policy-checked draft", () => {
+    const draft = parseNaturalLanguageIntent("Buy $500 of bAAPL on Base Sepolia under 40 bps slippage");
+    expect(draft).not.toBeNull();
+    expect(draft?.assetId).toBe("bAAPL");
+    expect(draft?.destChain).toBe("base-sepolia");
+    expect(draft?.amountIn7d).toBe("5000000000");
+    expect(draft?.maxSlippageBps).toBe(40);
+    expect(draft?.requiresPolicyCheck).toBe(true);
+    expect(draft?.requiresWalletSignature).toBe(true);
+  });
+});
