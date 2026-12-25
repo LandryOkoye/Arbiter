@@ -1,0 +1,241 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum SagaState {
+  INTENT_CREATED
+  AUCTION_OPEN
+  LEG_DISPATCHED
+  SETTLED
+  TIMED_OUT
+  REFUNDED
+}
+
+enum ExecutionGear {
+  SOLVER_AUCTION
+  DIRECT_ROUTE
+}
+
+enum AssetProvenance {
+  CANONICAL
+  WRAPPED
+  UNVERIFIED
+}
+
+enum ComplianceMode {
+  PERMISSIONLESS
+  PERMISSIONED
+}
+
+enum CorporateActionKind {
+  SPLIT
+  DIVIDEND
+  REBASE
+}
+
+enum RailJobStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+model User {
+  id        String   @id @default(cuid())
+  address   String   @unique // G..., M..., C..., or CAP-84 W...
+  nonce     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  policy  PolicyMirror?
+  intents Intent[]
+}
+
+model PolicyMirror {
+  id                    String         @id @default(cuid())
+  userId                String         @unique
+  user                  User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  ownerAddress          String         @unique
+  maxExposurePerAsset7d String
+  maxTradeSize7d        String
+  dailyVolumeCap7d      String
+  maxSlippageBps        Int
+  maxPegDriftBps        Int
+  maxOracleAgeSec       Int            @default(300)
+  hitlThreshold7d       String
+  approvedVenues        String[]
+  approvedIssuers       String[]
+  approvedChains        String[]
+  complianceMode        ComplianceMode @default(PERMISSIONLESS)
+  delegatedAgents       Json           @default("[]")
+  paused                Boolean        @default(false)
+  updatedAtMs           BigInt
+  createdAt             DateTime       @default(now())
+  updatedAt             DateTime       @updatedAt
+}
+
+model Intent {
+  id                String          @id @default(cuid())
+  intentId          String          @unique // 32-byte hex intent ID matching Soroban/EVM
+  userId            String?
+  user              User?           @relation(fields: [userId], references: [id], onDelete: SetNull)
+  ownerAddress      String
+  destChain         String
+  destRecipient     String
+  assetId           String
+  assetProvenance   AssetProvenance @default(CANONICAL)
+  venue             String
+  issuer            String
+  amountIn7d        String
+  minOutRaw         String
+  maxSlippageBps    Int
+  benchmarkPrice7d  String
+  routeHash         String
+  benchmarkRoute    Json?
+  state             SagaState       @default(INTENT_CREATED)
+  gear              ExecutionGear?
+  winningSolver     String?
+  fillProofHash     String?
+  realizedOutRaw    String?
+  realizedOut7d     String?
+  feePaid7d         String?
+  dust7d            String?
+  stellarTxHash     String?
+  cctpBurnTxHash    String?
+  cctpAttestation   String?
+  axelarMessageId   String?
+  destTxHash        String?
+  errorReason       String?
+  auctionDeadlineMs BigInt
+  deadlineMs        BigInt
+  createdAtMs       BigInt
+  updatedAtMs       BigInt
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  events        IntentEvent[]
+  bids          SolverBid[]
+  hitlApprovals HitlApproval[]
+
+  @@index([ownerAddress, createdAt])
+  @@index([state])
+}
+
+model IntentEvent {
+  id         String     @id @default(cuid())
+  intentId   String
+  intent     Intent     @relation(fields: [intentId], references: [intentId], onDelete: Cascade)
+  state      SagaState?
+  step       String
+  message    String
+  metadata   Json?
+  txHash     String?
+  source     String     @default("api")
+  observedMs BigInt
+  createdAt  DateTime   @default(now())
+
+  @@index([intentId, createdAt])
+}
+
+model Solver {
+  id           String      @id @default(cuid())
+  label        String      @unique
+  payoutAddr   String
+  evmAddr      String
+  active       Boolean     @default(true)
+  fillsWon     Int         @default(0)
+  fillsFailed  Int         @default(0)
+  avgLatencyMs Int         @default(0)
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+  bids         SolverBid[]
+}
+
+model SolverBid {
+  id             String   @id @default(cuid())
+  intentId       String
+  intent         Intent   @relation(fields: [intentId], references: [intentId], onDelete: Cascade)
+  solverId       String
+  solver         Solver   @relation(fields: [solverId], references: [id], onDelete: Cascade)
+  destChain      String
+  promisedOutRaw String
+  promisedOut7d  String
+  validUntilMs   BigInt
+  signature      String
+  accepted       Boolean  @default(false)
+  createdAt      DateTime @default(now())
+
+  @@index([intentId, promisedOut7d])
+}
+
+model HitlApproval {
+  id           String   @id @default(cuid())
+  intentId     String
+  intent       Intent   @relation(fields: [intentId], references: [intentId], onDelete: Cascade)
+  ownerAddress String
+  signature    String
+  approvedAtMs BigInt
+  createdAt    DateTime @default(now())
+
+  @@unique([intentId, ownerAddress])
+}
+
+model CorporateAction {
+  id               String              @id @default(cuid())
+  actionId         String              @unique
+  assetId          String
+  kind             CorporateActionKind
+  ratioNumerator   String
+  ratioDenominator String
+  effectiveAtMs    BigInt
+  sourceTxHash     String?
+  createdAt        DateTime            @default(now())
+
+  @@index([assetId, effectiveAtMs])
+}
+
+model ParitySnapshot {
+  id           String   @id @default(cuid())
+  side         String // "soroban" | "evm"
+  chain        String
+  config       Json
+  inSync       Boolean  @default(true)
+  mismatches   String[]
+  observedAtMs BigInt
+  createdAt    DateTime @default(now())
+
+  @@index([chain, createdAt])
+}
+
+model TtlEntry {
+  id              String   @id @default(cuid())
+  contractName    String
+  contractId      String
+  keyLabel        String   @unique
+  storageType     String // "instance" | "persistent"
+  liveUntilLedger Int
+  lastBumpedAt    DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+}
+
+model RailJob {
+  id             String        @id @default(cuid())
+  idempotencyKey String        @unique
+  intentId       String
+  step           String
+  status         RailJobStatus @default(PENDING)
+  attempts       Int           @default(0)
+  payload        Json
+  lastError      String?
+  runAfter       DateTime      @default(now())
+  lockedAt       DateTime?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  @@index([status, runAfter])
+}
