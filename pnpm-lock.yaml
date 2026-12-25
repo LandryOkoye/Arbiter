@@ -217,6 +217,31 @@ importers:
         specifier: ^3.2.4
         version: 3.2.7(@types/node@22.20.8)(jiti@2.7.0)(supports-color@8.1.1)(terser@5.51.4)
 
+  apps/agent:
+    dependencies:
+      '@arbiter/config':
+        specifier: workspace:*
+        version: link:../../packages/config
+      '@arbiter/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
+      '@arbiter/types':
+        specifier: workspace:*
+        version: link:../../packages/types
+      '@prisma/client':
+        specifier: ^6.16.0
+        version: 6.19.3(prisma@6.19.3(typescript@5.9.3))(typescript@5.9.3)
+    devDependencies:
+      '@types/node':
+        specifier: ^22.15.0
+        version: 22.20.8
+      typescript:
+        specifier: ^5.8.3
+        version: 5.9.3
+      vitest:
+        specifier: ^3.2.4
+        version: 3.2.7(@types/node@22.20.8)(jiti@2.7.0)(supports-color@8.1.1)(terser@5.51.4)
+
   apps/api:
     dependencies:
       '@arbiter/config':
