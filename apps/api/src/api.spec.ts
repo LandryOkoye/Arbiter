@@ -1,0 +1,82 @@
+import { describe, expect, it } from "vitest";
+import { PolicyService } from "./policy/policy.module";
+import { IntentsService } from "./intents/intents.module";
+import type { PrismaService } from "./prisma/prisma.module";
+import type { SagaStreamGateway } from "./realtime/realtime.module";
+
+describe("PolicyService.evaluateAgainstPolicy", () => {
+  const svc = new PolicyService({} as PrismaService);
+  const basePolicy = {
+    paused: false,
+    maxTradeSize7d: "5000000000",
+    maxSlippageBps: 100,
+    maxPegDriftBps: 50,
+    hitlThreshold7d: "2000000000",
+    approvedVenues: ["uniswap-v3", "mock-rwa"],
+    approvedIssuers: ["backed"],
+    approvedChains: ["base-sepolia"],
+    complianceMode: "PERMISSIONLESS",
+  };
+
+  it("allows valid trade and flags HITL above threshold", () => {
+    const res = svc.evaluateAgainstPolicy(basePolicy, {
+      ownerAddress: "GOWNER",
+      callerAddress: "GAGENT",
+      assetId: "bAAPL",
+      destChain: "base-sepolia",
+      venue: "mock-rwa",
+      issuer: "backed",
+      amountIn7d: "3000000000",
+      maxSlippageBps: 50,
+      pegDriftBps: 10,
+    });
+    expect(res.allowed).toBe(true);
+    expect(res.requiresHitl).toBe(true);
+    expect(res.violations).toHaveLength(0);
+  });
+
+  it("blocks peg drift breach and permissioned RWA without compliance", () => {
+    const res = svc.evaluateAgainstPolicy(
+      { ...basePolicy, complianceMode: "PERMISSIONED" },
+      {
+        ownerAddress: "GOWNER",
+        callerAddress: "GAGENT",
+        assetId: "bAAPL",
+        destChain: "base-sepolia",
+        venue: "mock-rwa",
+        issuer: "backed",
+        amountIn7d: "1000000000",
+        maxSlippageBps: 50,
+        pegDriftBps: 80,
+        complianceApproved: false,
+      },
+    );
+    expect(res.allowed).toBe(false);
+    expect(res.violations.length).toBe(2);
+  });
+});
+
+describe("IntentsService", () => {
+  const svc = new IntentsService({} as PrismaService, {} as SagaStreamGateway);
+
+  it("computes benchmark route using Circle CCTP + Axelar GMP", () => {
+    const q = svc.computeBenchmarkQuote({
+      owner: "GOWNER",
+      assetId: "bAAPL",
+      destChain: "base-sepolia",
+      amountIn7d: "2000000000",
+      maxSlippageBps: 50,
+    });
+    expect(q.capitalRail).toBe("CIRCLE_CCTP");
+    expect(q.messagingRail).toBe("AXELAR_GMP");
+    expect(BigInt(q.minOutRaw) < BigInt(q.expectedOutRaw)).toBe(true);
+    expect(q.routeHash.startsWith("0x")).toBe(true);
+  });
+
+  it("enforces valid Saga transitions", () => {
+    expect(svc.canTransition("INTENT_CREATED", "AUCTION_OPEN")).toBe(true);
+    expect(svc.canTransition("LEG_DISPATCHED", "TIMED_OUT")).toBe(true);
+    expect(svc.canTransition("TIMED_OUT", "REFUNDED")).toBe(true);
+    expect(svc.canTransition("INTENT_CREATED", "SETTLED")).toBe(false);
+  });
+});
