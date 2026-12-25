@@ -36,3 +36,12 @@ contracts/evm/docs/
 
 # Prisma generated local artifacts (keep schema & migrations tracked)
 apps/api/node_modules/.prisma/
+
+
+/inspo
+TESTNET_RUNBOOK.md
+.agents
+.claude
+BUILD_PLAN.md
+apps/web/next-env.d.ts
+skills-lock.json
