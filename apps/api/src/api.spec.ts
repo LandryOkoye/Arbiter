@@ -1,4 +1,7 @@
+import { Keypair } from "@stellar/stellar-sdk";
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
+import { verifyStellarMessageSignature } from "./auth/auth.module";
 import { PolicyService } from "./policy/policy.module";
 import { IntentsService } from "./intents/intents.module";
 import type { PrismaService } from "./prisma/prisma.module";
@@ -78,5 +81,26 @@ describe("IntentsService", () => {
     expect(svc.canTransition("LEG_DISPATCHED", "TIMED_OUT")).toBe(true);
     expect(svc.canTransition("TIMED_OUT", "REFUNDED")).toBe(true);
     expect(svc.canTransition("INTENT_CREATED", "SETTLED")).toBe(false);
+  });
+});
+
+describe("verifyStellarMessageSignature (Ed25519 + SEP-53)", () => {
+  it("accepts raw Ed25519 and SEP-53 Freighter signatures and rejects tampered ones", () => {
+    const kp = Keypair.random();
+    const message = "Arbiter Sign-In\nAddress: TEST\nNonce: 1234";
+
+    // Raw Ed25519
+    const rawSig = Buffer.from(kp.sign(Buffer.from(message, "utf8"))).toString("base64");
+    expect(verifyStellarMessageSignature(kp.publicKey(), message, rawSig)).toBe(true);
+
+    // SEP-53 prefix hash (Freighter signMessage)
+    const digest = createHash("sha256")
+      .update(Buffer.concat([Buffer.from("Stellar Signed Message:\n", "utf8"), Buffer.from(message, "utf8")]))
+      .digest();
+    const sep53Sig = Buffer.from(kp.sign(digest)).toString("hex");
+    expect(verifyStellarMessageSignature(kp.publicKey(), message, sep53Sig)).toBe(true);
+
+    // Wrong message fails
+    expect(verifyStellarMessageSignature(kp.publicKey(), "tampered", rawSig)).toBe(false);
   });
 });
