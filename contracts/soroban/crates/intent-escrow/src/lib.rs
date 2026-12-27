@@ -754,7 +754,7 @@ mod tests {
         ledger.init(&admin, &escrow_id, &operator);
 
         let msg = MessagingAdapterContractClient::new(&env, &msg_id);
-        msg.init(&admin, &escrow_id, &operator, &AdapterMode::AxelarGmp, &gateway);
+        msg.init(&admin, &escrow_id, &operator, &AdapterMode::Mock, &gateway);
         msg.set_allowed_router(
             &String::from_str(&env, "base-sepolia"),
             &String::from_str(&env, "0xrouter0001"),
