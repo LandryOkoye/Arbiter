@@ -1,8 +1,15 @@
+import "dotenv/config";
 import "reflect-metadata";
 import { Logger, ValidationPipe } from "@nestjs/common";
 import { NestFactory } from "@nestjs/core";
 import { DocumentBuilder, SwaggerModule } from "@nestjs/swagger";
+import { config as loadEnv } from "dotenv";
+import { resolve } from "node:path";
 import { AppModule } from "./app.module";
+
+// Load workspace root .env when started from apps/api or repo root.
+loadEnv({ path: resolve(process.cwd(), ".env") });
+loadEnv({ path: resolve(process.cwd(), "../../.env") });
 
 // Serialize Prisma BigInt columns cleanly in JSON responses.
 (BigInt.prototype as unknown as { toJSON: () => string }).toJSON = function () {
