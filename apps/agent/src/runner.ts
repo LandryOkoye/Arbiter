@@ -1,8 +1,10 @@
 import { PrismaClient } from "@prisma/client";
 import { shouldTriggerTimeoutRefund } from "./executor/gear-b.js";
+import type { LiveBaseSepoliaExecutor, LiveSorobanExecutor } from "./executor/live-clients.js";
 
 /**
- * Idempotent outbox worker polling `RailJob` rows with retry backoff & timeout guardian.
+ * Idempotent outbox worker polling `RailJob` rows with retry backoff,
+ * optional live Soroban & Base Sepolia executors, and timeout/refund guardian.
  */
 export class AgentRunner {
   private timer?: NodeJS.Timeout;
@@ -11,12 +13,18 @@ export class AgentRunner {
   constructor(
     private readonly prisma: PrismaClient,
     private readonly pollMs = 3_000,
+    private readonly sorobanExecutor?: LiveSorobanExecutor,
+    private readonly evmExecutor?: LiveBaseSepoliaExecutor,
   ) {}
 
   start() {
     if (this.running) return;
     this.running = true;
-    console.log(`[arbiter-agent] Started worker loop (poll=${this.pollMs}ms)`);
+    const sorobanMode = this.sorobanExecutor ? "LIVE Soroban" : "DB-only";
+    const evmMode = this.evmExecutor ? `LIVE EVM (${this.evmExecutor.address})` : "disabled";
+    console.log(
+      `[arbiter-agent] Started worker loop (mode=${sorobanMode}, evm=${evmMode}, poll=${this.pollMs}ms)`,
+    );
     this.timer = setInterval(() => {
       void this.tick().catch((err) => {
         console.error("[arbiter-agent] Tick error:", err);
@@ -63,7 +71,7 @@ export class AgentRunner {
       }
     }
 
-    // Timeout guardian: transition expired LEG_DISPATCHED intents to TIMED_OUT.
+    // Timeout guardian: transition expired LEG_DISPATCHED intents to TIMED_OUT (+ on-chain invoke if live).
     const inflight = await this.prisma.intent.findMany({
       where: { state: "LEG_DISPATCHED" },
       take: 25,
@@ -71,16 +79,25 @@ export class AgentRunner {
     const nowMs = Date.now();
     for (const intent of inflight) {
       if (shouldTriggerTimeoutRefund(Number(intent.deadlineMs), nowMs)) {
+        let txHash: string | null = null;
+        if (this.sorobanExecutor && intent.stellarTxHash) {
+          txHash = await this.sorobanExecutor.timeoutIntent(intent.intentId);
+          await this.sorobanExecutor.refundIntent(intent.intentId);
+        }
+        const nextState = txHash ? "REFUNDED" : "TIMED_OUT";
         await this.prisma.intent.update({
           where: { intentId: intent.intentId },
-          data: { state: "TIMED_OUT", updatedAtMs: BigInt(nowMs) },
+          data: { state: nextState, updatedAtMs: BigInt(nowMs) },
         });
         await this.prisma.intentEvent.create({
           data: {
             intentId: intent.intentId,
-            state: "TIMED_OUT",
+            state: nextState,
             step: "TIMEOUT_GUARDIAN",
-            message: "Deadline exceeded without fill proof — ready for auto-refund",
+            txHash,
+            message: txHash
+              ? `Deadline exceeded — executed on-chain timeout & refund (tx=${txHash})`
+              : "Deadline exceeded without fill proof — ready for auto-refund",
             source: "agent",
             observedMs: BigInt(nowMs),
           },
@@ -92,6 +109,13 @@ export class AgentRunner {
   private async processJob(intentId: string, step: string) {
     const nowMs = BigInt(Date.now());
     if (step === "OPEN_AUCTION") {
+      let txHash: string | null = null;
+      if (this.sorobanExecutor) {
+        const row = await this.prisma.intent.findUnique({ where: { intentId } });
+        if (row?.stellarTxHash) {
+          txHash = await this.sorobanExecutor.openAuction(intentId);
+        }
+      }
       await this.prisma.intent.update({
         where: { intentId },
         data: { state: "AUCTION_OPEN", updatedAtMs: nowMs },
@@ -101,7 +125,27 @@ export class AgentRunner {
           intentId,
           state: "AUCTION_OPEN",
           step: "OPEN_AUCTION",
-          message: "Opened Gear A solver auction window",
+          txHash,
+          message: txHash
+            ? `Opened Gear A solver auction on Soroban (tx=${txHash})`
+            : "Opened Gear A solver auction window",
+          source: "agent",
+          observedMs: nowMs,
+        },
+      });
+    } else if (step === "DISPATCH_DIRECT_ROUTE" && this.sorobanExecutor) {
+      const txHash = await this.sorobanExecutor.dispatchDirectRoute(intentId);
+      await this.prisma.intent.update({
+        where: { intentId },
+        data: { state: "LEG_DISPATCHED", gear: "DIRECT_ROUTE", updatedAtMs: nowMs },
+      });
+      await this.prisma.intentEvent.create({
+        data: {
+          intentId,
+          state: "LEG_DISPATCHED",
+          step: "DISPATCH_DIRECT_ROUTE",
+          txHash,
+          message: `Dispatched Gear B direct route on Soroban (tx=${txHash})`,
           source: "agent",
           observedMs: nowMs,
         },

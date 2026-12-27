@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  LiveBaseSepoliaExecutor,
   buildGearBPlan,
   classifyAssetProvenance,
   computeBenchmarkRoute,
   evaluatePegHealth,
+  normalizeEvmPrivateKey,
   parseNaturalLanguageIntent,
   pollCircleIrisAttestation,
   selectAuctionWinner,
@@ -117,5 +119,20 @@ describe("Arbiter Agent & Router", () => {
     expect(draft?.maxSlippageBps).toBe(40);
     expect(draft?.requiresPolicyCheck).toBe(true);
     expect(draft?.requiresWalletSignature).toBe(true);
+  });
+
+  it("normalizes EVM private keys with or without 0x prefix", () => {
+    const raw = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+    expect(normalizeEvmPrivateKey(raw)).toBe(`0x${raw}`);
+    expect(normalizeEvmPrivateKey(`0x${raw}`)).toBe(`0x${raw}`);
+    expect(normalizeEvmPrivateKey(`  0X${raw}  `)).toBe(`0x${raw}`);
+    expect(() => normalizeEvmPrivateKey("not-a-key")).toThrow(/Invalid EVM private key/);
+
+    const exec = new LiveBaseSepoliaExecutor({
+      rpcUrl: "https://sepolia.base.org",
+      privateKey: raw,
+      messageTransmitterV2: "0xE737e5cEBEEBa77EFE34D4aa090756590b1CE275",
+    });
+    expect(exec.address).toBe("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
   });
 });
