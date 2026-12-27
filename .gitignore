@@ -45,3 +45,6 @@ TESTNET_RUNBOOK.md
 BUILD_PLAN.md
 apps/web/next-env.d.ts
 skills-lock.json
+LOCAL_CREDENTIALS.md
+.soroban-deployments.json
+.evm-deployments.json
