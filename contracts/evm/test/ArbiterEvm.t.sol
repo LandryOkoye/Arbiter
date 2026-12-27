@@ -4,6 +4,7 @@ pragma solidity ^0.8.30;
 import {Test} from "forge-std/Test.sol";
 import {ArbiterDestRouter} from "../src/ArbiterDestRouter.sol";
 import {SolverSettlementRouter} from "../src/SolverSettlementRouter.sol";
+import {IMessageBridge} from "../src/interfaces/IMessageBridge.sol";
 import {AxelarGmpBridgeAdapter, IAxelarGateway, IAxelarGasService} from "../src/bridges/AxelarGmpBridgeAdapter.sol";
 import {MockRwaSwapAdapter} from "../src/adapters/MockRwaSwapAdapter.sol";
 import {MockERC20} from "../src/mocks/MockERC20.sol";
@@ -125,6 +126,8 @@ contract ArbiterEvmTest is Test {
         assertEq(gateway.calls(), 1);
         assertEq(gasService.totalPaid(), 0.001 ether);
         assertEq(keccak256(bytes(gateway.lastChain())), keccak256(bytes("stellar-2026-q1-2")));
+        IMessageBridge.FillProof memory decoded = abi.decode(gateway.lastPayload(), (IMessageBridge.FillProof));
+        assertEq(decoded.srcRouter, address(bridge));
 
         // Replay guard rejects duplicate intentId
         vm.startPrank(executor);
@@ -169,6 +172,8 @@ contract ArbiterEvmTest is Test {
         assertEq(dust, 0);
         assertEq(baapl.balanceOf(user), 1.05e18);
         assertEq(gateway.calls(), 1);
+        IMessageBridge.FillProof memory decodedSolver = abi.decode(gateway.lastPayload(), (IMessageBridge.FillProof));
+        assertEq(decodedSolver.srcRouter, address(bridge));
     }
 
     function test_ParityPauseAndRateLimit() public {
