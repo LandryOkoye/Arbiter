@@ -8,7 +8,7 @@ const LABELS: Record<SagaState, string> = {
   AUCTION_OPEN: "Auction",
   LEG_DISPATCHED: "Dispatched",
   SETTLED: "Settled",
-  TIMED_OUT: "Timed Out",
+  TIMED_OUT: "Timed out",
   REFUNDED: "Refunded",
 };
 
@@ -22,65 +22,51 @@ export function SagaStepper({ state }: { state: SagaState }) {
   const rowStyle: CSSProperties = {
     display: "flex",
     alignItems: "center",
-    gap: 5,
-    flexWrap: "nowrap",
+    gap: 8,
+    flexWrap: "wrap",
   };
 
   return (
-    <div style={rowStyle} aria-label={`Saga state: ${state}`}>
+    <div style={rowStyle} aria-label={`Saga state: ${LABELS[state]}`}>
       {steps.map((step, i) => {
         const done = i < activeIdx || (i === activeIdx && step === "SETTLED");
         const active = i === activeIdx && step !== "SETTLED";
         const isWarn = step === "TIMED_OUT" || step === "REFUNDED";
 
-        const bg = done
-          ? "rgba(34, 197, 94, 0.14)"
-          : active
-            ? isWarn
-              ? "rgba(239, 68, 68, 0.14)"
-              : "rgba(255, 100, 26, 0.18)"
-            : "rgba(255, 255, 255, 0.04)";
-        const border = done
-          ? "rgba(34, 197, 94, 0.38)"
-          : active
-            ? isWarn
-              ? "rgba(239, 68, 68, 0.42)"
-              : "rgba(255, 100, 26, 0.55)"
-            : "rgba(255, 255, 255, 0.09)";
-        const color = done
-          ? "#4ade80"
-          : active
-            ? isWarn
-              ? "#f87171"
-              : "#ff8547"
-            : "#71717a";
+        const dotColor = done ? "#4cc38a" : active ? (isWarn ? "#e5484d" : "#ff641a") : undefined;
+        const textColor = done || active ? "#ededed" : "#85858b";
+        const borderColor = active
+          ? isWarn
+            ? "rgba(229, 72, 77, 0.36)"
+            : "rgba(255, 100, 26, 0.36)"
+          : "rgba(237, 237, 237, 0.08)";
+        const bgColor = active ? "#232325" : "transparent";
 
         return (
-          <div key={step} style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+          <div key={step} style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
             <span
               style={{
                 display: "inline-flex",
                 alignItems: "center",
-                gap: 4,
-                padding: "2px 8px",
-                borderRadius: 999,
-                fontSize: 10.5,
-                fontWeight: 500,
-                letterSpacing: 0.1,
-                backgroundColor: bg,
-                border: `1px solid ${border}`,
-                color,
-                boxShadow: active && !isWarn ? "0 0 12px rgba(255, 100, 26, 0.22)" : "none",
+                gap: 6,
+                padding: "4px 8px",
+                borderRadius: 6,
+                fontSize: 12,
+                lineHeight: "16px",
+                fontWeight: active ? 500 : 400,
+                backgroundColor: bgColor,
+                border: `1px solid ${borderColor}`,
+                color: textColor,
                 whiteSpace: "nowrap",
               }}
             >
-              {(done || active) && (
+              {dotColor && (
                 <span
                   style={{
-                    width: 5,
-                    height: 5,
+                    width: 6,
+                    height: 6,
                     borderRadius: "50%",
-                    backgroundColor: color,
+                    backgroundColor: dotColor,
                     flexShrink: 0,
                   }}
                 />
@@ -88,7 +74,9 @@ export function SagaStepper({ state }: { state: SagaState }) {
               {LABELS[step]}
             </span>
             {i < steps.length - 1 && (
-              <span style={{ color: "rgba(255,255,255,0.22)", fontSize: 10 }}>→</span>
+              <span aria-hidden="true" style={{ color: "rgba(237, 237, 237, 0.24)", fontSize: 12 }}>
+                →
+              </span>
             )}
           </div>
         );

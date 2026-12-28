@@ -3,7 +3,7 @@
 import type { SagaState } from "@arbiter/types";
 import { ProvenanceBadge, RiskCheckCard, SagaStepper, StrKeyBadge } from "@arbiter/ui";
 import Link from "next/link";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   ArbiterMark,
   IconArrowDownLeft,
@@ -13,10 +13,11 @@ import {
   IconRefresh,
   IconSearch,
   IconSliders,
-  IconSpark,
   IconVault,
   IconWave,
 } from "@/components/Icons";
+import { useWallet } from "@/components/WalletContext";
+import { apiFetch } from "@/lib/api";
 import {
   DEMO_FLOW_SERIES,
   DEMO_INTENTS,
@@ -33,16 +34,51 @@ const METRIC_LABELS: Record<FlowMetricKey, string> = {
   DIRECT_B: "Gear B",
 };
 
-const LIMIT_SEGMENTS = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "", "", ""];
+const FILTER_ORDER: Array<"ALL" | SagaState> = ["ALL", "SETTLED", "LEG_DISPATCHED", "REFUNDED"];
+
+const FILTER_LABELS: Record<"ALL" | SagaState, string> = {
+  ALL: "All",
+  INTENT_CREATED: "Created",
+  AUCTION_OPEN: "Auction",
+  LEG_DISPATCHED: "Dispatched",
+  SETTLED: "Settled",
+  TIMED_OUT: "Timed out",
+  REFUNDED: "Refunded",
+};
 
 const STATUS_BADGE: Record<SagaState, { label: string; cls: string }> = {
   INTENT_CREATED: { label: "Created", cls: "" },
   AUCTION_OPEN: { label: "Auction", cls: "warn" },
   LEG_DISPATCHED: { label: "Dispatched", cls: "warn" },
   SETTLED: { label: "Settled", cls: "ok" },
-  TIMED_OUT: { label: "Timed Out", cls: "bad" },
+  TIMED_OUT: { label: "Timed out", cls: "bad" },
   REFUNDED: { label: "Refunded", cls: "bad" },
 };
+
+const EXPOSURE_CAP = 5_000;
+const EXPOSURE_SLICES = [
+  { key: "bAAPL", label: "bAAPL settled", amount: 500, color: "#ededed" },
+  { key: "bCSPX", label: "bCSPX settled", amount: 700, color: "#85858b" },
+  { key: "flight", label: "In flight", amount: 1_000, color: "#ff641a" },
+] as const;
+
+const EXPOSURE_USED = EXPOSURE_SLICES.reduce((sum, slice) => sum + slice.amount, 0);
+const EXPOSURE_HEADROOM = Math.max(0, EXPOSURE_CAP - EXPOSURE_USED);
+
+function formatUsd(value: number): string {
+  return value.toLocaleString("en-US", {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+function formatAxisTick(value: number): string {
+  if (value <= 0) return "$0";
+  if (value >= 1000) return `$${Math.round(value / 1000)}k`;
+  return `$${Math.round(value)}`;
+}
 
 function exportIntentsCsv() {
   const header = "intentId,assetId,destChain,amountIn7d,state,gear,winningSolver,fillProofHash";
@@ -68,6 +104,7 @@ function exportIntentsCsv() {
 }
 
 export default function TerminalPage() {
+  const wallet = useWallet();
   const [command, setCommand] = useState("Buy $500 of bAAPL on Base Sepolia under 50 bps slippage");
   const [asset, setAsset] = useState<"bAAPL" | "bCSPX">("bAAPL");
   const [amount, setAmount] = useState("500");
@@ -75,8 +112,8 @@ export default function TerminalPage() {
   const [gearMode, setGearMode] = useState<"HYBRID" | "DIRECT_ONLY">("HYBRID");
   const [sagaState, setSagaState] = useState<SagaState>("INTENT_CREATED");
   const [running, setRunning] = useState(false);
+  const [submitNote, setSubmitNote] = useState<string | null>(null);
 
-  // Dashboard visual state inspired by terminal_inspo.png
   const [flowMetric, setFlowMetric] = useState<FlowMetricKey>("NOTIONAL");
   const [flowRange, setFlowRange] = useState<FlowRangeKey>("WEEKLY");
   const [selectedBarIdx, setSelectedBarIdx] = useState(7);
@@ -102,12 +139,14 @@ export default function TerminalPage() {
 
   const violations: string[] = [];
   if (amountNum <= 0) violations.push("Enter a positive USDC amount");
-  if (amountNum > 5000) violations.push("Exceeds Policy Passport max trade size ($5,000)");
+  if (amountNum > 5000) violations.push("Exceeds policy passport max trade size ($5,000.00)");
   if (slippageNum < 0) violations.push("Slippage bps cannot be negative");
-  if (slippageNum > 100) violations.push("Slippage exceeds Policy Passport cap (100 bps)");
+  if (slippageNum > 100) violations.push("Slippage exceeds policy passport cap (100 bps)");
 
   const flowPoints = DEMO_FLOW_SERIES[flowRange][flowMetric];
-  const maxBar = Math.max(...flowPoints.map((p) => p.value), 1);
+  const rawMax = Math.max(...flowPoints.map((p) => p.value), 1);
+  const chartCeiling = Math.ceil(rawMax / 5000) * 5000 || 5000;
+  const yTicks = [chartCeiling, chartCeiling * 0.66, chartCeiling * 0.33, 0];
   const flowTotal = flowPoints.reduce((acc, p) => acc + p.value, 0);
   const activePoint = flowPoints[Math.min(selectedBarIdx, flowPoints.length - 1)] ?? flowPoints[0];
 
@@ -125,6 +164,29 @@ export default function TerminalPage() {
     });
   }, [searchQuery, stateFilter]);
 
+  const inFlightIntents = useMemo(
+    () => DEMO_INTENTS.filter((i) => i.state === "LEG_DISPATCHED" || i.state === "AUCTION_OPEN"),
+    [],
+  );
+
+  const allFilteredSelected =
+    filteredIntents.length > 0 && filteredIntents.every((i) => Boolean(selectedIds[i.intentId]));
+
+  function toggleAllFiltered() {
+    if (allFilteredSelected) {
+      setSelectedIds({});
+      return;
+    }
+    const next: Record<string, boolean> = {};
+    for (const intent of filteredIntents) next[intent.intentId] = true;
+    setSelectedIds(next);
+  }
+
+  function cycleFilter() {
+    const idx = FILTER_ORDER.indexOf(stateFilter);
+    setStateFilter(FILTER_ORDER[(idx + 1) % FILTER_ORDER.length] ?? "ALL");
+  }
+
   function parseDraft() {
     const m = command.match(/\$?(\d+(?:\.\d+)?)/);
     if (m?.[1]) setAmount(m[1]);
@@ -134,8 +196,45 @@ export default function TerminalPage() {
     if (s?.[1]) setSlippage(s[1]);
   }
 
-  function simulateSaga() {
+  useEffect(() => {
+    if (wallet.lastSagaEvent?.state) {
+      setSagaState(wallet.lastSagaEvent.state as SagaState);
+      setSubmitNote(
+        `Live stream: ${wallet.lastSagaEvent.intentId.slice(0, 10)}… → ${wallet.lastSagaEvent.state}`,
+      );
+    }
+  }, [wallet.lastSagaEvent]);
+
+  async function simulateSaga() {
     if (!allowed || running) return;
+    setSubmitNote(null);
+
+    if (wallet.apiOnline && wallet.address) {
+      setRunning(true);
+      try {
+        const created = await apiFetch<{ intentId: string; state: SagaState }>("/v1/intents", {
+          method: "POST",
+          body: JSON.stringify({
+            ownerAddress: wallet.address,
+            destChain: "base-sepolia",
+            destRecipient: "0xbDD5A7a963EcA056f5A416268B1C2AC833E3e432",
+            assetId: asset,
+            venue: "mock-rwa",
+            issuer: "backed",
+            amountIn7d: String(Math.round(amountNum * 1e7)),
+            maxSlippageBps: slippageNum,
+          }),
+        });
+        setSagaState(created.state);
+        setSubmitNote(`Queued intent ${created.intentId.slice(0, 14)}… in Postgres and WebSocket stream`);
+      } catch (err) {
+        setSubmitNote(`Intent error: ${(err as Error).message}`);
+      } finally {
+        setRunning(false);
+      }
+      return;
+    }
+
     for (const id of timersRef.current) window.clearTimeout(id);
     timersRef.current = [];
     setRunning(true);
@@ -158,84 +257,82 @@ export default function TerminalPage() {
     setSelectedIds((prev) => ({ ...prev, [intentId]: !prev[intentId] }));
   }
 
-  const exposureUsed = 1200;
-  const exposureCap = 5000;
+  const usedPct = Math.round((EXPOSURE_USED / EXPOSURE_CAP) * 100);
 
   return (
     <div className="t-cockpit">
-      {/* LEFT MAIN COMMAND COLUMN */}
+      {/* Main settlement desk column */}
       <div className="t-cockpit-main">
-        {/* Top Action Toolbar */}
         <div className="t-toolbar">
           <div className="t-toolbar-actions">
-            <Link href="/treasury" className="btn ghost">
-              <IconVault size={14} />
-              <span>Manage Vault</span>
+            <button type="button" className="btn primary" onClick={focusComposer}>
+              <IconPlus size={16} />
+              <span>New intent</span>
+            </button>
+            <Link href="/treasury" className="btn">
+              <IconVault size={16} />
+              <span>Manage vault</span>
             </Link>
             <button type="button" className="btn ghost" onClick={exportIntentsCsv}>
-              <IconDownload size={14} />
+              <IconDownload size={16} />
               <span>Export CSV</span>
             </button>
-            <button type="button" className="btn primary" onClick={focusComposer}>
-              <IconPlus size={14} />
-              <span>New Intent</span>
-            </button>
           </div>
-          <div className="pill" style={{ fontSize: 11 }}>
-            <span className="mono" style={{ color: "var(--ember)" }}>
-              P30
-            </span>
-            <span>Two-Gear Router · Live</span>
+          <div className="t-toolbar-meta mono">
+            <span className="t-status-dot ok" />
+            <span>P30 · Two-gear router</span>
           </div>
         </div>
 
-        {/* 3 KPI Summary Cards */}
+        {/* Stat row — numbers, label, and grounded context only */}
         <div className="grid-3">
           <div className="kpi-card">
-            <span className="kpi-label">Total Vault Liquidity</span>
-            <div className="kpi-row">
-              <div className="kpi">$23,750.00</div>
-              <span className="delta-pill ok">+8.4%</span>
-            </div>
+            <span className="kpi-label">Total vault liquidity</span>
+            <div className="kpi">{formatUsd(23_750)}</div>
+            <span className="kpi-meta">$4,250.00 liquid USDC</span>
           </div>
           <div className="kpi-card">
-            <span className="kpi-label">Idle Yield Parked</span>
-            <div className="kpi-row">
-              <div className="kpi">$18,500.00</div>
-              <span className="delta-pill">+4.6% APY</span>
-            </div>
+            <span className="kpi-label">Idle yield parked</span>
+            <div className="kpi">{formatUsd(18_500)}</div>
+            <span className="kpi-meta">4.6% APY target · 77.9% of vault</span>
           </div>
           <div className="kpi-card">
-            <span className="kpi-label">Active Escrow Locks</span>
-            <div className="kpi-row">
-              <div className="kpi">$1,000.00</div>
-              <span className="delta-pill">1 in flight</span>
-            </div>
+            <span className="kpi-label">Active escrow locks</span>
+            <div className="kpi">{formatUsd(1_000)}</div>
+            <span className="kpi-meta">
+              {inFlightIntents.length} {inFlightIntents.length === 1 ? "saga" : "sagas"} in flight
+            </span>
           </div>
         </div>
 
-        {/* Signature Settlement Flow Bar Chart with Luminous Ember Peak */}
+        {/* Moment 1: Settlement flow chart */}
         <section className="card" aria-label="Settlement flow chart">
-          <div className="card-head" style={{ marginBottom: 8 }}>
-            <div>
-              <div className="muted" style={{ marginBottom: 4 }}>
-                Settlement Flow · {flowRange === "WEEKLY" ? "Rolling 11 Sessions" : "Year to Date"}
-              </div>
-              <div className="kpi" style={{ fontSize: 28 }}>
-                {flowTotal.toLocaleString("en-US", {
-                  style: "currency",
-                  currency: "USD",
-                  maximumFractionDigits: 0,
-                })}
-              </div>
+          <div
+            className="card-head"
+            style={{ alignItems: "flex-start", flexWrap: "wrap", marginBottom: 16 }}
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              <span className="kpi-label">
+                Settlement flow · {flowRange === "WEEKLY" ? "Rolling 11 sessions" : "Rolling 11 months"}
+              </span>
+              <div className="kpi">{formatUsd(flowTotal)}</div>
             </div>
-            <button
-              type="button"
-              className="btn sm ghost mono"
-              onClick={() => setFlowRange((prev) => (prev === "WEEKLY" ? "MONTHLY" : "WEEKLY"))}
-            >
-              {flowRange === "WEEKLY" ? "Weekly" : "Monthly"}
-            </button>
+            <div className="seg-group" role="group" aria-label="Chart range">
+              <button
+                type="button"
+                className={`seg-btn${flowRange === "WEEKLY" ? " active" : ""}`}
+                onClick={() => setFlowRange("WEEKLY")}
+              >
+                Weekly
+              </button>
+              <button
+                type="button"
+                className={`seg-btn${flowRange === "MONTHLY" ? " active" : ""}`}
+                onClick={() => setFlowRange("MONTHLY")}
+              >
+                Monthly
+              </button>
+            </div>
           </div>
 
           <div
@@ -245,10 +342,9 @@ export default function TerminalPage() {
               justifyContent: "space-between",
               gap: 12,
               flexWrap: "wrap",
-              marginBottom: 4,
             }}
           >
-            <div className="seg-group" role="tablist" aria-label="Flow metric">
+            <div className="seg-group" role="tablist" aria-label="Execution gear metric">
               {(Object.keys(METRIC_LABELS) as FlowMetricKey[]).map((key) => (
                 <button
                   key={key}
@@ -263,105 +359,111 @@ export default function TerminalPage() {
               ))}
             </div>
             {activePoint && (
-              <span className="muted mono" style={{ fontSize: 11 }}>
-                {activePoint.label}:{" "}
-                <strong style={{ color: "#f4f4f5" }}>
-                  ${activePoint.value.toLocaleString()}
-                </strong>{" "}
-                ({activePoint.fills} fills)
+              <span className="muted mono" style={{ fontVariantNumeric: "tabular-nums" }}>
+                {activePoint.label} ·{" "}
+                <span style={{ color: "var(--text)" }}>{formatUsd(activePoint.value)}</span> ·{" "}
+                {activePoint.fills} fills
               </span>
             )}
           </div>
 
-          <div className="chart-bars">
-            {flowPoints.map((pt, idx) => {
-              const pct = Math.max(16, Math.round((pt.value / maxBar) * 100));
-              const isActive = idx === selectedBarIdx;
-              return (
-                <button
-                  key={pt.label}
-                  type="button"
-                  className={`chart-bar-slot${isActive ? " active" : ""}`}
-                  onClick={() => setSelectedBarIdx(idx)}
-                  aria-label={`${pt.label}: $${pt.value.toLocaleString()}, ${pt.fills} fills`}
-                >
-                  {isActive && (
-                    <span className="chart-tooltip">${pt.value.toLocaleString()}</span>
-                  )}
-                  <div className="chart-bar" style={{ height: `${pct}%` }} />
-                </button>
-              );
-            })}
-          </div>
-          <div className="chart-axis-row">
-            {flowPoints.map((pt, idx) => (
-              <span
-                key={pt.label}
-                className={`chart-axis-label${idx === selectedBarIdx ? " active" : ""}`}
-              >
-                {pt.label}
-              </span>
-            ))}
+          <div className="chart-shell">
+            <div className="chart-plot">
+              <div className="chart-y-axis" aria-hidden="true">
+                {yTicks.map((tick) => (
+                  <span key={tick}>{formatAxisTick(tick)}</span>
+                ))}
+              </div>
+              <div className="chart-stage">
+                <div className="chart-grid-lines" aria-hidden="true">
+                  {yTicks.map((tick) => (
+                    <div key={tick} className="chart-grid-line" />
+                  ))}
+                </div>
+                <div className="chart-bars">
+                  {flowPoints.map((pt, idx) => {
+                    const ratio = Math.max(0.06, Math.min(1, pt.value / chartCeiling));
+                    const isActive = idx === selectedBarIdx;
+                    return (
+                      <button
+                        key={pt.label}
+                        type="button"
+                        className={`chart-bar-slot${isActive ? " active" : ""}`}
+                        onClick={() => setSelectedBarIdx(idx)}
+                        aria-label={`${pt.label}: ${formatUsd(pt.value)}, ${pt.fills} fills`}
+                        aria-pressed={isActive}
+                      >
+                        {isActive && (
+                          <span className="chart-tooltip">{formatUsd(pt.value)}</span>
+                        )}
+                        <div className="chart-bar-wrap">
+                          <div
+                            className="chart-bar"
+                            style={{ transform: `scaleY(${ratio})` }}
+                          />
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+            <div className="chart-axis-row">
+              <span />
+              <div className="chart-x-labels">
+                {flowPoints.map((pt, idx) => (
+                  <span
+                    key={pt.label}
+                    className={`chart-axis-label${idx === selectedBarIdx ? " active" : ""}`}
+                  >
+                    {pt.label}
+                  </span>
+                ))}
+              </div>
+            </div>
           </div>
         </section>
 
-        {/* Natural-Language Agent Composer & Order Ticket */}
+        {/* Agent composer and order ticket */}
         <section ref={composerRef} className="card">
           <div className="card-head">
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <span
-                style={{
-                  width: 24,
-                  height: 24,
-                  borderRadius: 6,
-                  background: "var(--ember-soft)",
-                  border: "1px solid rgba(255,100,26,0.34)",
-                  color: "var(--ember)",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <IconSpark size={13} />
-              </span>
-              <h2>Natural-Language Agent Composer</h2>
-            </div>
+            <h2>Agent composer</h2>
             <ProvenanceBadge provenance="CANONICAL" pegDriftBps={asset === "bCSPX" ? 8 : 11} />
           </div>
 
-          <div style={{ display: "flex", gap: 8, marginBottom: 14, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
             <div className="search-wrap">
-              <IconSearch size={14} />
+              <IconSearch size={16} />
               <input
                 className="input"
                 value={command}
                 onChange={(e) => setCommand(e.target.value)}
-                placeholder="e.g. Buy $500 of bAAPL on Base Sepolia under 50 bps slippage"
-                aria-label="Natural language trade intent"
+                placeholder="Buy $500 of bAAPL under 50 bps"
+                aria-label="Trade intent command"
               />
             </div>
             <button type="button" className="btn" onClick={parseDraft}>
-              Parse Draft
+              Parse
             </button>
           </div>
 
           <div className="grid-2" style={{ alignItems: "start" }}>
             <div>
               <div className="field">
-                <label htmlFor="asset-select">Target Tokenized Asset (Phase 1 Permissionless)</label>
+                <label htmlFor="asset-select">Target asset</label>
                 <select
                   id="asset-select"
                   className="select"
                   value={asset}
                   onChange={(e) => setAsset(e.target.value as "bAAPL" | "bCSPX")}
                 >
-                  <option value="bAAPL">bAAPL — Backed Apple (Base Sepolia · Canonical)</option>
-                  <option value="bCSPX">bCSPX — Backed S&amp;P 500 (Base Sepolia · Canonical)</option>
+                  <option value="bAAPL">bAAPL — Backed Apple (Base Sepolia)</option>
+                  <option value="bCSPX">bCSPX — Backed S&amp;P 500 (Base Sepolia)</option>
                 </select>
               </div>
               <div className="grid-2">
                 <div className="field">
-                  <label htmlFor="amount-input">Spend (USDC · 7d)</label>
+                  <label htmlFor="amount-input">Spend (USDC)</label>
                   <input
                     id="amount-input"
                     className="input mono"
@@ -370,7 +472,7 @@ export default function TerminalPage() {
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="slippage-input">Max Slippage (bps)</label>
+                  <label htmlFor="slippage-input">Max slippage (bps)</label>
                   <input
                     id="slippage-input"
                     className="input mono"
@@ -380,44 +482,79 @@ export default function TerminalPage() {
                 </div>
               </div>
               <div className="field" style={{ marginBottom: 0 }}>
-                <label htmlFor="gear-select">Execution Gear</label>
+                <label htmlFor="gear-select">Execution gear</label>
                 <select
                   id="gear-select"
                   className="select"
                   value={gearMode}
                   onChange={(e) => setGearMode(e.target.value as "HYBRID" | "DIRECT_ONLY")}
                 >
-                  <option value="HYBRID">Hybrid (Gear A Auction → Gear B CCTP Fallback)</option>
-                  <option value="DIRECT_ONLY">Gear B Direct Only (CCTP + Axelar GMP)</option>
+                  <option value="HYBRID">Hybrid (Gear A auction, Gear B fallback)</option>
+                  <option value="DIRECT_ONLY">Gear B direct (CCTP and Axelar GMP)</option>
                 </select>
               </div>
             </div>
 
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <div className="card-subtle">
-                <div className="grid-2" style={{ marginBottom: 10 }}>
+                <div className="grid-2" style={{ marginBottom: 16 }}>
                   <div>
-                    <div className="muted">Expected Output</div>
-                    <div className="kpi" style={{ fontSize: 19, marginTop: 3 }}>
+                    <div className="muted">Expected output</div>
+                    <div
+                      className="mono"
+                      style={{
+                        fontSize: 16,
+                        lineHeight: "24px",
+                        fontWeight: 500,
+                        marginTop: 4,
+                        color: "var(--text)",
+                      }}
+                    >
                       {expectedShares} {asset}
                     </div>
                   </div>
                   <div>
-                    <div className="muted">Rail Fee / ETA</div>
-                    <div className="kpi" style={{ fontSize: 19, marginTop: 3 }}>
+                    <div className="muted">Rail fee and ETA</div>
+                    <div
+                      className="mono"
+                      style={{
+                        fontSize: 16,
+                        lineHeight: "24px",
+                        fontWeight: 500,
+                        marginTop: 4,
+                        color: "var(--text)",
+                      }}
+                    >
                       25 bps · ~60s
                     </div>
                   </div>
                 </div>
-                <div className="muted" style={{ lineHeight: 1.65, fontSize: 11.5 }}>
-                  1. Soroban <span className="mono">intent-escrow</span> validates &amp; locks USDC
-                  <br />
-                  2. Capital rail: <strong style={{ color: "#e4e4e7" }}>Circle CCTP (D27)</strong> → Iris proof
-                  <br />
-                  3. Destination swap on <strong style={{ color: "#e4e4e7" }}>Base Sepolia</strong>
-                  <br />
-                  4. <strong style={{ color: "#e4e4e7" }}>Axelar GMP</strong> returns canonical FillProof
-                </div>
+                <ol className="composer-steps">
+                  <li>
+                    <span className="composer-step-num">1</span>
+                    <span>
+                      Soroban <span className="mono">intent-escrow</span> validates and locks USDC
+                    </span>
+                  </li>
+                  <li>
+                    <span className="composer-step-num">2</span>
+                    <span>
+                      Capital rail: <strong>Circle CCTP (D27)</strong> with Iris attestation
+                    </span>
+                  </li>
+                  <li>
+                    <span className="composer-step-num">3</span>
+                    <span>
+                      Destination swap on <strong>Base Sepolia</strong>
+                    </span>
+                  </li>
+                  <li>
+                    <span className="composer-step-num">4</span>
+                    <span>
+                      <strong>Axelar GMP</strong> returns canonical fill proof
+                    </span>
+                  </li>
+                </ol>
               </div>
 
               <RiskCheckCard
@@ -427,23 +564,32 @@ export default function TerminalPage() {
               <button
                 type="button"
                 className="btn primary"
-                style={{ width: "100%", padding: "11px 16px" }}
-                onClick={simulateSaga}
+                style={{ width: "100%" }}
+                onClick={() => void simulateSaga()}
                 disabled={!allowed || running}
               >
                 {running
-                  ? "Executing Async Saga..."
-                  : requiresHitl
-                    ? "Approve HITL & Dispatch Intent"
-                    : "Sign Intent & Start Saga (Demo)"}
+                  ? "Executing async saga"
+                  : wallet.apiOnline && wallet.address
+                    ? requiresHitl
+                      ? "Approve and create intent"
+                      : "Create intent"
+                    : requiresHitl
+                      ? "Approve and simulate saga"
+                      : "Simulate saga"}
               </button>
+              {submitNote && (
+                <div className="muted mono" style={{ color: "var(--text-secondary)" }}>
+                  {submitNote}
+                </div>
+              )}
             </div>
           </div>
 
           <div
             style={{
-              marginTop: 14,
-              paddingTop: 14,
+              marginTop: 20,
+              paddingTop: 16,
               borderTop: "1px solid var(--border)",
               display: "flex",
               alignItems: "center",
@@ -452,55 +598,47 @@ export default function TerminalPage() {
               flexWrap: "wrap",
             }}
           >
-            <span className="muted" style={{ fontSize: 11.5 }}>
-              Live Async Saga State Machine
-            </span>
+            <span className="muted">Saga state</span>
             <SagaStepper state={sagaState} />
           </div>
         </section>
 
-        {/* Searchable Recent Cross-Chain Sagas Table */}
+        {/* Recent cross-chain sagas table */}
         <section className="card">
           <div className="card-head" style={{ flexWrap: "wrap" }}>
             <div className="search-wrap" style={{ maxWidth: 320 }}>
-              <IconSearch size={14} />
+              <IconSearch size={16} />
               <input
                 className="input"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search intents, solvers, assets..."
+                placeholder="Search intents, solvers, assets"
                 aria-label="Search recent sagas"
               />
             </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <button
-                type="button"
-                className="btn sm ghost"
-                onClick={() =>
-                  setStateFilter((prev) =>
-                    prev === "ALL" ? "SETTLED" : prev === "SETTLED" ? "LEG_DISPATCHED" : "ALL",
-                  )
-                }
-              >
-                <IconSliders size={13} />
-                <span>Filter: {stateFilter}</span>
-              </button>
-              <button type="button" className="btn sm ghost" onClick={exportIntentsCsv}>
-                <IconDownload size={13} />
-                <span>Export</span>
-              </button>
-            </div>
+            <button type="button" className="btn sm ghost" onClick={cycleFilter}>
+              <IconSliders size={16} />
+              <span>Filter: {FILTER_LABELS[stateFilter]}</span>
+            </button>
           </div>
 
           <div className="table-scroll">
             <table className="table">
               <thead>
                 <tr>
-                  <th style={{ width: 34 }} />
+                  <th style={{ width: 40 }}>
+                    <input
+                      type="checkbox"
+                      className="t-checkbox"
+                      checked={allFilteredSelected}
+                      onChange={toggleAllFiltered}
+                      aria-label="Select all visible intents"
+                    />
+                  </th>
                   <th>Intent ID</th>
                   <th>Asset</th>
-                  <th>Amount</th>
-                  <th>Route / Solver</th>
+                  <th>Solver route</th>
+                  <th className="num">Amount</th>
                   <th>Status</th>
                 </tr>
               </thead>
@@ -523,24 +661,23 @@ export default function TerminalPage() {
                       </td>
                       <td style={{ whiteSpace: "nowrap" }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                          <span
-                            className={`asset-avatar ${intent.assetId === "bAAPL" ? "aapl" : "cspx"}`}
-                          >
+                          <span className="asset-avatar">
                             {intent.assetId === "bAAPL" ? "AP" : "SP"}
                           </span>
                           <div>
-                            <div style={{ fontWeight: 500, fontSize: 12.5 }}>{intent.assetId}</div>
-                            <div className="muted" style={{ fontSize: 10.5 }}>
-                              {intent.destChain}
-                            </div>
+                            <div style={{ fontWeight: 500 }}>{intent.assetId}</div>
+                            <div className="muted">{intent.destChain}</div>
                           </div>
                         </div>
                       </td>
-                      <td className="mono" style={{ whiteSpace: "nowrap" }}>
-                        {formatUsdc7d(intent.amountIn7d)}
-                      </td>
-                      <td className="mono" style={{ fontSize: 11.5, color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
+                      <td
+                        className="mono"
+                        style={{ fontSize: 12, color: "var(--text-secondary)", whiteSpace: "nowrap" }}
+                      >
                         {intent.winningSolver ?? "—"}
+                      </td>
+                      <td className="mono num" style={{ whiteSpace: "nowrap" }}>
+                        {formatUsdc7d(intent.amountIn7d)}
                       </td>
                       <td style={{ whiteSpace: "nowrap" }}>
                         <span className={`pill ${STATUS_BADGE[intent.state].cls}`}>
@@ -564,198 +701,218 @@ export default function TerminalPage() {
         </section>
       </div>
 
-      {/* RIGHT INSPECTOR RAIL (Matching terminal_inspo.png) */}
-      <aside className="t-cockpit-rail" aria-label="Passport and limits sidebar">
-        <div className="search-wrap">
-          <IconSearch size={14} />
-          <input
-            className="input"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search anything..."
-            aria-label="Global terminal search"
-          />
-        </div>
-
-        {/* Toggle + CTA row */}
+      {/* Right inspector rail */}
+      <aside className="t-cockpit-rail" aria-label="Passport and policy rail">
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <div className="seg-group">
+          <div className="seg-group" role="tablist" aria-label="Account card view">
             <button
               type="button"
+              role="tab"
+              aria-selected={cardMode === "PASSPORT"}
               className={`seg-btn${cardMode === "PASSPORT" ? " active" : ""}`}
               onClick={() => setCardMode("PASSPORT")}
-              style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
             >
-              <span
-                style={{
-                  width: 6,
-                  height: 6,
-                  borderRadius: "50%",
-                  background: cardMode === "PASSPORT" ? "var(--ok)" : "var(--text-muted)",
-                }}
-              />
               Passport
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={cardMode === "VAULT"}
               className={`seg-btn${cardMode === "VAULT" ? " active" : ""}`}
               onClick={() => setCardMode("VAULT")}
             >
               W-Vault
             </button>
           </div>
-          <Link href="/policy" className="btn primary sm">
-            <IconPlus size={13} />
-            <span>Edit Policy</span>
+          <Link href="/policy" className="btn sm">
+            Edit policy
           </Link>
         </div>
 
-        {/* Signature Metallic Smart-Account Card */}
+        {/* Moment 2: Anodized graphite account card */}
         <div className="metallic-card">
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <IconWave size={16} style={{ color: "rgba(255,255,255,0.65)" }} />
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+            <IconWave size={16} style={{ color: "var(--text-secondary)" }} />
             <div style={{ textAlign: "right" }}>
-              <div className="mono" style={{ fontSize: 12, letterSpacing: "0.08em", color: "#f4f4f5" }}>
-                {cardMode === "PASSPORT" ? "**** **** 000A" : "CAP-84 •••• 0001"}
+              <div className="mono" style={{ fontSize: 12, lineHeight: "16px", color: "var(--text)" }}>
+                {cardMode === "PASSPORT" ? "•••• •••• 000A" : "CAP-84 •••• 0001"}
               </div>
-              <div className="mono" style={{ fontSize: 9.5, color: "rgba(255,255,255,0.48)" }}>
-                P30 / 180d TTL
+              <div className="mono muted" style={{ marginTop: 4 }}>
+                P30 · 180d TTL
               </div>
             </div>
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <div className="metallic-chip" />
-            <span className="mono" style={{ fontSize: 10, color: "rgba(255,255,255,0.52)" }}>
-              {cardMode === "PASSPORT" ? "HITL ≥ $2,000 · 50 bps DRIFT" : "VIRTUAL SUB-BALANCE"}
+          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            <div className="metallic-chip" aria-hidden="true" />
+            <span className="mono" style={{ fontSize: 12, lineHeight: "16px", color: "var(--text-secondary)" }}>
+              {cardMode === "PASSPORT" ? "HITL ≥ $2,000.00 · 50 bps" : "Muxed sub-balance"}
             </span>
           </div>
 
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-end", gap: 10 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-end", gap: 8 }}>
             <div>
-              <div style={{ fontSize: 10, color: "rgba(255,255,255,0.48)", marginBottom: 3 }}>
-                {cardMode === "PASSPORT" ? "Smart Account Owner" : "Muxed Treasury Contract"}
+              <div className="muted" style={{ marginBottom: 4 }}>
+                {cardMode === "PASSPORT" ? "Smart account owner" : "Treasury contract"}
               </div>
               <StrKeyBadge address={cardMode === "PASSPORT" ? DEMO_OWNER_G : DEMO_VAULT_W} />
             </div>
             <div
               style={
                 {
-                  color: "rgba(255,255,255,0.85)",
-                  "--mark-cutout": "#1a1a1d",
-                } as React.CSSProperties
+                  color: "var(--text)",
+                  "--mark-cutout": "#171719",
+                } as CSSProperties
               }
             >
-              <ArbiterMark size={22} />
+              <ArbiterMark size={20} />
             </div>
           </div>
         </div>
 
-        {/* Quick Actions */}
-        <div>
-          <div style={{ fontSize: 12.5, fontWeight: 500, marginBottom: 9, color: "#e4e4e7" }}>
-            Quick Action
-          </div>
+        {/* Quick actions */}
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <span className="kpi-label">Quick actions</span>
           <div className="quick-actions-row">
             <Link href="/treasury" className="quick-pill">
-              <IconPlus size={12} /> Deposit
+              <IconPlus size={16} />
+              <span>Deposit</span>
             </Link>
             <button type="button" className="quick-pill" onClick={focusComposer}>
-              <IconArrowUpRight size={12} /> Route
+              <IconArrowUpRight size={16} />
+              <span>Route</span>
             </button>
             <Link href="/passport" className="quick-pill">
-              <IconArrowDownLeft size={12} /> Check
+              <IconArrowDownLeft size={16} />
+              <span>Check</span>
             </Link>
             <button
               type="button"
               className="t-icon-btn"
               aria-label="Reset saga simulator"
               onClick={() => setSagaState("INTENT_CREATED")}
-              style={{ width: 34, height: 34 }}
+              style={{ width: 36, height: 36 }}
             >
-              <IconRefresh size={13} />
+              <IconRefresh size={16} />
             </button>
           </div>
         </div>
 
-        {/* Segmented Policy Exposure Meter (Smart Spending Limits inspired) */}
+        {/* Daily policy limit — mathematically exact proportional bar */}
         <section className="card">
-          <div className="card-head" style={{ marginBottom: 6 }}>
-            <h3>Daily Policy Limit</h3>
-            <span className="pill ok" style={{ fontSize: 10, padding: "2px 8px" }}>
+          <div className="card-head" style={{ marginBottom: 8 }}>
+            <h3>Daily policy limit</h3>
+            <span className="pill ok">
+              <span className="pill-dot" />
               Active
             </span>
           </div>
-          <div style={{ display: "flex", alignItems: "baseline", gap: 6 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <span
-              className="tabular"
-              style={{ fontFamily: "var(--font-display)", fontSize: 18, fontWeight: 500 }}
+              className="mono"
+              style={{ fontSize: 20, lineHeight: "24px", fontWeight: 500, color: "var(--text)" }}
             >
-              ${exposureUsed.toLocaleString()} used
+              {formatUsd(EXPOSURE_USED)}
             </span>
-            <span className="muted">from ${exposureCap.toLocaleString()} cap</span>
+            <span className="muted mono">
+              {usedPct}% of {formatUsd(EXPOSURE_CAP)} daily cap
+            </span>
           </div>
 
-          <div style={{ marginTop: 14, fontSize: 11.5, color: "var(--text-secondary)" }}>
-            Exposure Breakdown
-          </div>
-          <div className="limit-segments" aria-label="Policy cap utilization 70 percent">
-            {LIMIT_SEGMENTS.map((cls, i) => (
-              <div key={i} className={`limit-seg${cls ? ` ${cls}` : ""}`} />
+          <div
+            className="exposure-bar"
+            role="img"
+            aria-label={`${usedPct}% of ${formatUsd(EXPOSURE_CAP)} daily policy limit used`}
+          >
+            {EXPOSURE_SLICES.map((slice) => (
+              <div
+                key={slice.key}
+                className="exposure-seg"
+                style={{
+                  width: `${(slice.amount / EXPOSURE_CAP) * 100}%`,
+                  background: slice.color,
+                }}
+              />
             ))}
           </div>
-          <div className="limit-legend">
-            <div className="limit-legend-item">
-              <span className="swatch" style={{ background: "#e84e14" }} />
-              <span>bAAPL (27%)</span>
-            </div>
-            <div className="limit-legend-item">
-              <span className="swatch" style={{ background: "#f5f5f5" }} />
-              <span>bCSPX (35%)</span>
-            </div>
-            <div className="limit-legend-item">
-              <span className="swatch" style={{ background: "#ff9452" }} />
-              <span>In Flight (18%)</span>
-            </div>
-            <div className="limit-legend-item">
-              <span className="swatch" style={{ background: "rgba(255,255,255,0.22)" }} />
-              <span>Headroom (20%)</span>
+
+          <div className="exposure-legend">
+            {EXPOSURE_SLICES.map((slice) => (
+              <div key={slice.key} className="exposure-legend-row">
+                <span className="exposure-legend-label">
+                  <span className="swatch" style={{ background: slice.color }} />
+                  <span>{slice.label}</span>
+                </span>
+                <span className="mono" style={{ color: "var(--text)" }}>
+                  {formatUsd(slice.amount)} ({Math.round((slice.amount / EXPOSURE_CAP) * 100)}%)
+                </span>
+              </div>
+            ))}
+            <div className="exposure-legend-row">
+              <span className="exposure-legend-label">
+                <span className="swatch" style={{ background: "rgba(237, 237, 237, 0.14)" }} />
+                <span>Headroom</span>
+              </span>
+              <span className="mono">
+                {formatUsd(EXPOSURE_HEADROOM)} ({100 - usedPct}%)
+              </span>
             </div>
           </div>
         </section>
 
-        {/* Scheduled / Pending Attestations */}
+        {/* Active attestations derived from in-flight intents */}
         <section className="card">
-          <div className="card-head" style={{ marginBottom: 10 }}>
-            <h3>Active Attestations</h3>
-            <Link href="/ledger" className="t-icon-btn" style={{ width: 26, height: 26 }} aria-label="Open ledger">
-              <IconPlus size={12} />
+          <div className="card-head" style={{ marginBottom: 12 }}>
+            <h3>Active attestations</h3>
+            <Link
+              href="/ledger"
+              className="t-icon-btn"
+              style={{ width: 28, height: 28 }}
+              aria-label="Open clearing ledger"
+            >
+              <IconPlus size={16} />
             </Link>
           </div>
-          <div className="card-subtle" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                <span className="asset-avatar cspx">SP</span>
-                <div>
-                  <div style={{ fontSize: 12.5, fontWeight: 500 }}>bCSPX · Base Sepolia</div>
-                  <div className="muted mono" style={{ fontSize: 10.5 }}>
-                    0x3c10…a4f2 · CCTP Iris
+          {inFlightIntents.length > 0 ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              {inFlightIntents.map((intent) => (
+                <div
+                  key={intent.intentId}
+                  className="card-subtle"
+                  style={{ display: "flex", flexDirection: "column", gap: 12 }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                    <span className="asset-avatar">
+                      {intent.assetId === "bAAPL" ? "AP" : "SP"}
+                    </span>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 13, lineHeight: "20px", fontWeight: 500 }}>
+                        {intent.assetId} · {intent.destChain}
+                      </div>
+                      <div className="muted mono">
+                        {intent.intentId} · CCTP Iris
+                      </div>
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <span className="mono" style={{ fontSize: 14, fontWeight: 500 }}>
+                      {formatUsdc7d(intent.amountIn7d)}
+                    </span>
+                    <span className={`pill ${STATUS_BADGE[intent.state].cls}`}>
+                      <span className="pill-dot" />
+                      {STATUS_BADGE[intent.state].label}
+                    </span>
                   </div>
                 </div>
-              </div>
+              ))}
             </div>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-              <span className="mono" style={{ fontSize: 13.5, fontWeight: 500 }}>
-                $1,000.00
-              </span>
-              <span className="pill warn">
-                <span className="pill-dot" />
-                Dispatched
-              </span>
-            </div>
-          </div>
-          <Link href="/ledger" className="btn ghost sm" style={{ width: "100%", marginTop: 10 }}>
-            View All Sagas
+          ) : (
+            <p className="muted" style={{ margin: 0 }}>
+              No cross-chain attestations in flight
+            </p>
+          )}
+          <Link href="/ledger" className="btn ghost sm" style={{ width: "100%", marginTop: 12 }}>
+            View all sagas
           </Link>
         </section>
       </aside>

@@ -1,7 +1,7 @@
 "use client";
 
 import { StrKeyBadge } from "@arbiter/ui";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ArbiterMark,
   IconArrowDownLeft,
@@ -11,17 +11,62 @@ import {
   IconVault,
   IconWave,
 } from "@/components/Icons";
+import { useWallet } from "@/components/WalletContext";
+import { apiFetch, type TreasurySummaryResponse, type UnsignedTxResponse } from "@/lib/api";
 import { DEMO_VAULT_W } from "@/lib/demo-data";
 
 export default function TreasuryPage() {
-  const [amount, setAmount] = useState("1000");
+  const wallet = useWallet();
+  const [amount, setAmount] = useState("100");
   const [status, setStatus] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [summary, setSummary] = useState<TreasurySummaryResponse | null>(null);
 
-  const liquid = 4250;
-  const yieldParked = 18500;
-  const escrow = 1000;
+  useEffect(() => {
+    if (!wallet.address || !wallet.apiOnline) {
+      setSummary(null);
+      return;
+    }
+    apiFetch<TreasurySummaryResponse>(`/v1/treasury/${wallet.address}`)
+      .then(setSummary)
+      .catch(() => setSummary(null));
+  }, [wallet.address, wallet.apiOnline]);
+
+  const liquid = summary ? Number(summary.liquidUsdc7d) / 1e7 : 4250;
+  const yieldParked = summary ? Number(summary.parkedYieldUsdc7d) / 1e7 : 18500;
+  const escrow = summary ? Number(summary.escrowedUsdc7d) / 1e7 : 1000;
   const total = liquid + yieldParked + escrow;
+
+  async function handleVaultAction(kind: "deposit" | "withdraw") {
+    setBusy(true);
+    setStatus(null);
+    try {
+      if (!wallet.address || !wallet.apiOnline) {
+        setStatus(
+          `Connect Freighter with the live API running to sign a real ${kind} XDR for $${amount} USDC.`,
+        );
+        return;
+      }
+      const amount7d = String(Math.round(Number(amount || "0") * 1e7));
+      const tx = await apiFetch<UnsignedTxResponse>(`/v1/treasury/tx/${kind}`, {
+        method: "POST",
+        body: JSON.stringify({ address: wallet.address, amount7d }),
+      });
+      if (!tx.unsignedXdr) {
+        setStatus(tx.error ?? "Failed to build unsigned Soroban XDR");
+        return;
+      }
+      const submitted = await wallet.signAndSubmitXdr(tx.unsignedXdr, tx.networkPassphrase);
+      setStatus(`Submitted ${kind} on Stellar Testnet (tx=${submitted.hash}).`);
+      const next = await apiFetch<TreasurySummaryResponse>(`/v1/treasury/${wallet.address}`);
+      setSummary(next);
+    } catch (err) {
+      setStatus(`Vault ${kind} error: ${(err as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function copyVault() {
     try {
@@ -133,26 +178,20 @@ export default function TreasuryPage() {
             <button
               type="button"
               className="btn primary"
-              onClick={() =>
-                setStatus(
-                  `Prepared unsigned deposit XDR for $${amount} USDC (sign in Freighter once deployed).`,
-                )
-              }
+              disabled={busy}
+              onClick={() => void handleVaultAction("deposit")}
             >
               <IconArrowDownLeft size={14} />
-              <span>Deposit USDC</span>
+              <span>{busy ? "Signing…" : "Deposit USDC"}</span>
             </button>
             <button
               type="button"
               className="btn"
-              onClick={() =>
-                setStatus(
-                  `Prepared unsigned withdraw XDR for $${amount} USDC (auto-unwinds yield if liquid balance is short).`,
-                )
-              }
+              disabled={busy}
+              onClick={() => void handleVaultAction("withdraw")}
             >
               <IconArrowUpRight size={14} />
-              <span>Withdraw USDC</span>
+              <span>{busy ? "Signing…" : "Withdraw USDC"}</span>
             </button>
           </div>
           {status && (

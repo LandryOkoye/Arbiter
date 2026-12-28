@@ -4,27 +4,28 @@ export function RiskCheckCard({ result }: { result: PolicyCheckResult }) {
   const ok = result.allowed;
   const hitl = ok && result.requiresHitl;
 
-  const accent = !ok ? "#f87171" : hitl ? "#fb923c" : "#4ade80";
-  const bg = !ok
-    ? "rgba(239, 68, 68, 0.08)"
-    : hitl
-      ? "rgba(255, 100, 26, 0.1)"
-      : "rgba(34, 197, 94, 0.08)";
+  const accent = !ok ? "#e5484d" : hitl ? "#ff641a" : "#4cc38a";
   const border = !ok
-    ? "rgba(239, 68, 68, 0.28)"
+    ? "rgba(229, 72, 77, 0.28)"
     : hitl
-      ? "rgba(255, 100, 26, 0.34)"
-      : "rgba(34, 197, 94, 0.26)";
+      ? "rgba(255, 100, 26, 0.28)"
+      : "rgba(76, 195, 138, 0.24)";
+  const bg = !ok
+    ? "rgba(229, 72, 77, 0.06)"
+    : hitl
+      ? "rgba(255, 100, 26, 0.06)"
+      : "rgba(76, 195, 138, 0.06)";
 
   return (
     <div
       style={{
-        padding: "11px 13px",
-        borderRadius: 12,
+        padding: "12px 16px",
+        borderRadius: 8,
         backgroundColor: bg,
         border: `1px solid ${border}`,
-        fontSize: 12.5,
-        color: "#f4f4f5",
+        fontSize: 13,
+        lineHeight: "20px",
+        color: "#ededed",
       }}
     >
       <div
@@ -32,31 +33,30 @@ export function RiskCheckCard({ result }: { result: PolicyCheckResult }) {
           display: "flex",
           alignItems: "center",
           gap: 8,
-          fontWeight: 600,
-          color: accent,
-          marginBottom: result.violations.length ? 6 : 0,
+          fontWeight: 500,
+          color: "#ededed",
+          marginBottom: result.violations.length ? 8 : 0,
         }}
       >
         <span
           style={{
-            width: 7,
-            height: 7,
+            width: 6,
+            height: 6,
             borderRadius: "50%",
             backgroundColor: accent,
-            boxShadow: `0 0 8px ${accent}`,
             flexShrink: 0,
           }}
         />
         <span>
           {ok
             ? result.requiresHitl
-              ? "Policy Passed — Human Approval (HITL) Required"
-              : "Policy Passport Passed"
-            : "Blocked by Policy & Risk Passport"}
+              ? "Policy passed, human approval required"
+              : "Policy passport passed"
+            : "Blocked by policy passport"}
         </span>
       </div>
       {result.violations.length > 0 && (
-        <ul style={{ margin: 0, paddingLeft: 18, color: "#fca5a5", lineHeight: 1.55, fontSize: 12 }}>
+        <ul style={{ margin: 0, paddingLeft: 20, color: "#e5484d", lineHeight: "20px", fontSize: 12 }}>
           {result.violations.map((v, idx) => (
             <li key={idx}>{v}</li>
           ))}
