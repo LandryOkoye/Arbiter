@@ -1,8 +1,11 @@
 "use client";
 
+import type { PolicyCheckResult } from "@arbiter/types";
 import { RiskCheckCard } from "@arbiter/ui";
 import { useState } from "react";
 import { IconCheck, IconCopy, IconSpark } from "@/components/Icons";
+import { useWallet } from "@/components/WalletContext";
+import { apiFetch } from "@/lib/api";
 
 const PRESETS = [
   { label: "Standard ($1.5k)", amt: "1500", drift: "18", slip: "45" },
@@ -12,10 +15,13 @@ const PRESETS = [
 ];
 
 export default function PassportPlaygroundPage() {
+  const wallet = useWallet();
   const [amountUsd, setAmountUsd] = useState("1500");
   const [driftBps, setDriftBps] = useState("18");
   const [slippageBps, setSlippageBps] = useState("45");
   const [copied, setCopied] = useState(false);
+  const [liveResult, setLiveResult] = useState<PolicyCheckResult | null>(null);
+  const [checking, setChecking] = useState(false);
 
   const amt = Number(amountUsd || "0");
   const drift = Number(driftBps || "0");
@@ -116,13 +122,49 @@ export default function PassportPlaygroundPage() {
           />
         </div>
 
+        <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+          <button
+            type="button"
+            className="btn primary sm"
+            disabled={checking}
+            onClick={async () => {
+              setChecking(true);
+              try {
+                const res = await apiFetch<PolicyCheckResult>("/v1/policy/check", {
+                  method: "POST",
+                  body: JSON.stringify({
+                    ownerAddress: wallet.address ?? "GDARBITERDEMOOWNERADDRESSTESTNET00000000000000000000000A",
+                    callerAddress: wallet.address ?? "GDARBITERDEMOOWNERADDRESSTESTNET00000000000000000000000A",
+                    assetId: "bAAPL",
+                    destChain: "base-sepolia",
+                    venue: "uniswap-v3",
+                    issuer: "backed",
+                    amountIn7d: String(Math.round(Math.max(0, amt) * 1e7)),
+                    maxSlippageBps: slip,
+                    pegDriftBps: drift,
+                  }),
+                });
+                setLiveResult(res);
+              } catch {
+                setLiveResult(null);
+              } finally {
+                setChecking(false);
+              }
+            }}
+          >
+            {checking ? "Querying API…" : "Run Live /v1/policy/check"}
+          </button>
+        </div>
+
         <RiskCheckCard
-          result={{
-            allowed: violations.length === 0,
-            requiresHitl: amt >= 2000,
-            violations,
-            checkedAtMs: Date.now(),
-          }}
+          result={
+            liveResult ?? {
+              allowed: violations.length === 0,
+              requiresHitl: amt >= 2000,
+              violations,
+              checkedAtMs: Date.now(),
+            }
+          }
         />
       </section>
 

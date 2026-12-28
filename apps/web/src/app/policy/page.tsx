@@ -2,8 +2,11 @@
 
 import { useState } from "react";
 import { IconCheck, IconShield } from "@/components/Icons";
+import { useWallet } from "@/components/WalletContext";
+import { apiFetch, type UnsignedTxResponse } from "@/lib/api";
 
 export default function PolicyPage() {
+  const wallet = useWallet();
   const [maxTrade, setMaxTrade] = useState("5000");
   const [maxExposure, setMaxExposure] = useState("25000");
   const [maxSlippage, setMaxSlippage] = useState("100");
@@ -11,7 +14,51 @@ export default function PolicyPage() {
   const [hitl, setHitl] = useState("2000");
   const [mode, setMode] = useState("PERMISSIONLESS");
   const [saved, setSaved] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   const [revoked, setRevoked] = useState(false);
+
+  async function savePolicy() {
+    setSaving(true);
+    setStatusMsg(null);
+    try {
+      if (!wallet.address || !wallet.apiOnline) {
+        setSaved(true);
+        setStatusMsg("Saved locally (connect Freighter + start API to commit on Soroban).");
+        return;
+      }
+      const payload = {
+        ownerAddress: wallet.address,
+        maxExposurePerAsset7d: String(Math.round(Number(maxExposure || "0") * 1e7)),
+        maxTradeSize7d: String(Math.round(Number(maxTrade || "0") * 1e7)),
+        dailyVolumeCap7d: String(Math.round(Number(maxExposure || "0") * 1e7)),
+        maxSlippageBps: Number(maxSlippage || "0"),
+        maxPegDriftBps: Number(maxDrift || "0"),
+        hitlThreshold7d: String(Math.round(Number(hitl || "0") * 1e7)),
+        approvedVenues: ["mock-rwa", "uniswap-v3"],
+        approvedIssuers: ["backed"],
+        approvedChains: ["base-sepolia"],
+        complianceMode: mode,
+        paused: false,
+      };
+      await apiFetch("/v1/policy/tx/update", { method: "POST", body: JSON.stringify(payload) });
+      const built = await apiFetch<UnsignedTxResponse>("/v1/policy/tx/build", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (built.unsignedXdr) {
+        const res = await wallet.signAndSubmitXdr(built.unsignedXdr, built.networkPassphrase);
+        setStatusMsg(`Policy Passport updated on Soroban (tx=${res.hash}).`);
+      } else {
+        setStatusMsg(`Mirror saved in Postgres (${built.error ?? "XDR skipped"}).`);
+      }
+      setSaved(true);
+    } catch (err) {
+      setStatusMsg(`Policy update error: ${(err as Error).message}`);
+    } finally {
+      setSaving(false);
+    }
+  }
 
   return (
     <>
@@ -110,17 +157,22 @@ export default function PolicyPage() {
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 6, flexWrap: "wrap" }}>
-          <button type="button" className="btn primary" onClick={() => setSaved(true)}>
+          <button type="button" className="btn primary" disabled={saving} onClick={() => void savePolicy()}>
             <IconCheck size={14} />
-            <span>Update Policy Passport (Demo)</span>
+            <span>{saving ? "Saving…" : wallet.apiOnline && wallet.address ? "Sign & Save Policy Passport" : "Update Policy Passport (Demo)"}</span>
           </button>
           {saved && (
             <span className="pill ok">
               <span className="pill-dot" />
-              Saved locally
+              {wallet.apiOnline && wallet.address ? "Synced" : "Saved locally"}
             </span>
           )}
         </div>
+        {statusMsg && (
+          <p className="muted mono" style={{ marginTop: 10, fontSize: 11.5, color: "#fdba74" }}>
+            {statusMsg}
+          </p>
+        )}
       </section>
 
       <div className="grid-2">
