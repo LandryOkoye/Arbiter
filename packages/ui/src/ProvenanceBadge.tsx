@@ -1,24 +1,9 @@
 import type { AssetProvenance } from "@arbiter/types";
 
-const MAP: Record<AssetProvenance, { label: string; bg: string; color: string; border: string }> = {
-  CANONICAL: {
-    label: "Canonical",
-    bg: "rgba(34, 197, 94, 0.12)",
-    color: "#4ade80",
-    border: "rgba(34, 197, 94, 0.28)",
-  },
-  WRAPPED: {
-    label: "Wrapped",
-    bg: "rgba(255, 100, 26, 0.14)",
-    color: "#fb923c",
-    border: "rgba(255, 100, 26, 0.34)",
-  },
-  UNVERIFIED: {
-    label: "Unverified",
-    bg: "rgba(239, 68, 68, 0.12)",
-    color: "#f87171",
-    border: "rgba(239, 68, 68, 0.3)",
-  },
+const MAP: Record<AssetProvenance, { label: string; dot: string }> = {
+  CANONICAL: { label: "Canonical", dot: "#4cc38a" },
+  WRAPPED: { label: "Wrapped", dot: "#ff641a" },
+  UNVERIFIED: { label: "Unverified", dot: "#e5484d" },
 };
 
 export function ProvenanceBadge({
@@ -34,29 +19,37 @@ export function ProvenanceBadge({
       style={{
         display: "inline-flex",
         alignItems: "center",
-        gap: 6,
-        padding: "3px 9px",
-        borderRadius: 999,
-        fontSize: 11,
-        fontWeight: 500,
-        backgroundColor: m.bg,
-        color: m.color,
-        border: `1px solid ${m.border}`,
+        gap: 8,
+        padding: "4px 8px",
+        borderRadius: 6,
+        fontSize: 12,
+        lineHeight: "16px",
+        fontWeight: 400,
+        backgroundColor: "rgba(237, 237, 237, 0.04)",
+        color: "#a1a1a6",
+        border: "1px solid rgba(237, 237, 237, 0.08)",
         whiteSpace: "nowrap",
       }}
     >
       <span
         style={{
-          width: 5,
-          height: 5,
+          width: 6,
+          height: 6,
           borderRadius: "50%",
-          backgroundColor: m.color,
+          backgroundColor: m.dot,
+          flexShrink: 0,
         }}
       />
-      <span>{m.label}</span>
+      <span style={{ color: "#ededed" }}>{m.label}</span>
       {pegDriftBps !== undefined && (
-        <span style={{ opacity: 0.8, fontVariantNumeric: "tabular-nums" }}>
-          · {pegDriftBps} bps
+        <span
+          style={{
+            fontFamily: "var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)",
+            color: "#85858b",
+            fontVariantNumeric: "tabular-nums",
+          }}
+        >
+          {pegDriftBps} bps drift
         </span>
       )}
     </span>
