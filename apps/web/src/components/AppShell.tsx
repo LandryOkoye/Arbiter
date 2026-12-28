@@ -15,10 +15,11 @@ import {
   IconPulse,
   IconShield,
   IconSidebarToggle,
-  IconSpark,
+  IconTerminal,
   IconVault,
   IconX,
 } from "@/components/Icons";
+import { useWallet } from "@/components/WalletContext";
 import { DEMO_OWNER_G } from "@/lib/demo-data";
 
 interface NavItem {
@@ -30,44 +31,43 @@ interface NavItem {
 const NAV_GROUPS: Array<{ id: string; title: string; items: NavItem[] }> = [
   {
     id: "main",
-    title: "Main",
+    title: "Workspace",
     items: [
       { href: "/terminal", label: "Terminal", icon: IconGrid },
-      { href: "/treasury", label: "Treasury & Yield", icon: IconVault },
-      { href: "/policy", label: "Policy Passport", icon: IconShield },
-      { href: "/ledger", label: "Clearing Ledger", icon: IconLedger },
+      { href: "/treasury", label: "Treasury and yield", icon: IconVault },
+      { href: "/policy", label: "Policy passport", icon: IconShield },
+      { href: "/ledger", label: "Clearing ledger", icon: IconLedger },
     ],
   },
   {
     id: "features",
-    title: "Features",
+    title: "Operations",
     items: [
-      { href: "/solvers", label: "Solvers & Health", icon: IconPulse },
-      { href: "/passport", label: "Agent Playground", icon: IconSpark },
+      { href: "/solvers", label: "Solvers and health", icon: IconPulse },
+      { href: "/passport", label: "Agent playground", icon: IconTerminal },
     ],
   },
   {
     id: "tools",
-    title: "Overview",
-    items: [{ href: "/", label: "Landing Page", icon: IconCompass }],
+    title: "Site",
+    items: [{ href: "/", label: "Landing page", icon: IconCompass }],
   },
 ];
 
 const PAGE_TITLES: Record<string, string> = {
-  "/terminal": "Trade Terminal",
-  "/treasury": "Treasury & Yield",
-  "/policy": "Policy Passport",
-  "/ledger": "Clearing Ledger",
-  "/solvers": "Solvers & Health",
-  "/passport": "Agent Playground",
+  "/terminal": "Trade terminal",
+  "/treasury": "Treasury and yield",
+  "/policy": "Policy passport",
+  "/ledger": "Clearing ledger",
+  "/solvers": "Solvers and health",
+  "/passport": "Agent playground",
 };
 
 export function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
-  const [connected, setConnected] = useState(false);
+  const wallet = useWallet();
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [promoOpen, setPromoOpen] = useState(true);
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
     main: true,
     features: true,
@@ -79,7 +79,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     return <>{children}</>;
   }
 
-  const pageTitle = PAGE_TITLES[pathname] ?? "Arbiter Terminal";
+  const pageTitle = PAGE_TITLES[pathname] ?? "Arbiter terminal";
 
   function toggleGroup(id: string) {
     setOpenGroups((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -99,26 +99,40 @@ export function AppShell({ children }: { children: ReactNode }) {
       >
         <div className="t-sidebar-top">
           <Link href="/" className="t-brand" onClick={() => setMobileOpen(false)}>
-            <ArbiterMark size={22} />
+            <ArbiterMark size={20} />
             {!collapsed && <span>Arbiter</span>}
           </Link>
+          {!collapsed && (
+            <button
+              type="button"
+              className="t-icon-btn"
+              aria-label="Collapse sidebar"
+              onClick={() => {
+                if (mobileOpen) {
+                  setMobileOpen(false);
+                } else {
+                  setCollapsed(true);
+                }
+              }}
+            >
+              {mobileOpen ? <IconX size={16} /> : <IconSidebarToggle size={16} />}
+            </button>
+          )}
+        </div>
+
+        {collapsed && (
           <button
             type="button"
             className="t-icon-btn"
-            aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-            onClick={() => {
-              if (mobileOpen) {
-                setMobileOpen(false);
-              } else {
-                setCollapsed((prev) => !prev);
-              }
-            }}
+            style={{ alignSelf: "center" }}
+            aria-label="Expand sidebar"
+            onClick={() => setCollapsed(false)}
           >
-            {mobileOpen ? <IconX size={15} /> : <IconSidebarToggle size={15} />}
+            <IconSidebarToggle size={16} />
           </button>
-        </div>
+        )}
 
-        <nav style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+        <nav className="t-nav">
           {NAV_GROUPS.map((group) => {
             const isOpen = openGroups[group.id] ?? true;
             return (
@@ -132,10 +146,10 @@ export function AppShell({ children }: { children: ReactNode }) {
                   >
                     <span>{group.title}</span>
                     <IconChevronDown
-                      size={13}
+                      size={16}
+                      className="t-nav-chevron"
                       style={{
                         transform: isOpen ? "rotate(0deg)" : "rotate(-90deg)",
-                        transition: "transform 0.15s ease",
                       }}
                     />
                   </button>
@@ -165,45 +179,21 @@ export function AppShell({ children }: { children: ReactNode }) {
           })}
         </nav>
 
-        {!collapsed && promoOpen && (
-          <div className="t-sidebar-promo">
-            <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
-              <span className="t-promo-badge">
-                <IconSpark size={14} />
+        {!collapsed && (
+          <footer className="t-sidebar-footer" aria-label="Protocol status">
+            <div className="t-sidebar-status-row">
+              <span className="t-sidebar-status-label">
+                <span className="t-status-dot ok" />
+                <span>Testnet P30</span>
               </span>
-              <button
-                type="button"
-                aria-label="Dismiss protocol notice"
-                onClick={() => setPromoOpen(false)}
-                style={{
-                  background: "transparent",
-                  border: "none",
-                  color: "rgba(255,255,255,0.45)",
-                  cursor: "pointer",
-                  padding: 2,
-                }}
-              >
-                <IconX size={13} />
-              </button>
-            </div>
-            <div>
-              <p className="t-promo-title">Protocol 30 Active</p>
-              <p className="t-promo-desc">
-                CAP-84 muxed W-accounts, CCTP Domain 27, and Axelar GMP fill proofs verified on testnet.
-              </p>
-            </div>
-            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-              <Link href="/passport" className="btn primary sm" style={{ flex: 1 }}>
-                Simulate Policy
-              </Link>
-              <Link
-                href="/solvers"
-                style={{ fontSize: 11, color: "rgba(255,255,255,0.65)", padding: "0 4px" }}
-              >
-                Health
+              <Link href="/solvers" className="t-sidebar-footer-link">
+                TTL health
               </Link>
             </div>
-          </div>
+            <div className="t-sidebar-status-row mono">
+              <span>CAP-84 · CCTP D27</span>
+            </div>
+          </footer>
         )}
       </aside>
 
@@ -219,58 +209,56 @@ export function AppShell({ children }: { children: ReactNode }) {
               <IconMenu size={16} />
             </button>
             <h1 className="t-page-title">{pageTitle}</h1>
-            <span className="pill ok t-topbar-parity">
-              <span className="pill-dot" />
-              Parity: IN SYNC
+            <span className="t-topbar-status">
+              <span className={`t-status-dot ${wallet.apiOnline ? "ok" : "warn"}`} />
+              <span>{wallet.apiOnline ? "API live" : "Demo data"}</span>
             </span>
           </div>
 
           <div className="t-topbar-right">
-            <span
-              className="pill mono t-topbar-route"
-              style={{ fontSize: 10.5, color: "var(--text-secondary)" }}
-            >
+            <span className="t-topbar-route mono">
               Stellar Testnet → Base Sepolia
             </span>
             <Link
               href="/solvers"
               className="t-icon-btn t-topbar-bell"
-              aria-label="Protocol health alerts"
-              title="Solvers & TTL Health"
+              aria-label="Solvers and TTL health"
+              title="Solvers and TTL health"
             >
-              <IconBell size={15} />
+              <IconBell size={16} />
             </Link>
-            {connected ? (
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <StrKeyBadge address={DEMO_OWNER_G} />
+            {wallet.address ? (
+              <div className="t-wallet-connected">
+                <StrKeyBadge address={wallet.address} />
                 <button
                   type="button"
-                  className="t-icon-btn"
-                  title="Disconnect demo wallet"
-                  aria-label="Disconnect demo wallet"
-                  onClick={() => setConnected(false)}
-                  style={{
-                    background: "linear-gradient(135deg, #ff782b, #c2390b)",
-                    color: "#fff",
-                    borderColor: "rgba(255,140,80,0.45)",
-                    fontSize: 11,
-                    fontWeight: 700,
-                  }}
+                  className="btn ghost sm"
+                  title="Disconnect Freighter wallet"
+                  aria-label="Disconnect Freighter wallet"
+                  onClick={wallet.disconnect}
                 >
-                  A
+                  Disconnect
                 </button>
               </div>
             ) : (
               <button
                 type="button"
-                className="btn primary sm"
-                onClick={() => setConnected(true)}
+                className="btn sm"
+                disabled={wallet.connecting}
+                onClick={() => void wallet.connect()}
+                title={wallet.error ?? `Connect Freighter Testnet wallet (demo address: ${DEMO_OWNER_G.slice(0, 8)}…)`}
               >
-                Connect
+                {wallet.connecting ? "Connecting" : "Connect Freighter"}
               </button>
             )}
           </div>
         </header>
+
+        {wallet.error && (
+          <div className="t-wallet-error" role="alert">
+            {wallet.error}
+          </div>
+        )}
 
         <main className="t-content">{children}</main>
       </div>
