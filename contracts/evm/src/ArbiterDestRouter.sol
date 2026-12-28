@@ -133,7 +133,8 @@ contract ArbiterDestRouter is ParityGuard {
         IMessageBridge.FillProof memory proof = IMessageBridge.FillProof({
             intentId: p.intentId,
             destChain: chainName,
-            srcRouter: address(this),
+            // Match the canonical bridge sender allowlisted on Soroban `messaging-adapter`.
+            srcRouter: address(messageBridge),
             tokenOut: p.tokenOut,
             amountIn6d: p.amountIn6d,
             amountOutRaw: amountOutRaw,

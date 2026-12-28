@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@arbiter/config": "workspace:*",
+    "@arbiter/sdk": "workspace:*",
     "@arbiter/types": "workspace:*",
     "@nestjs/common": "^11.1.0",
     "@nestjs/core": "^11.1.0",
@@ -23,8 +24,10 @@
     "@nestjs/swagger": "^11.1.0",
     "@nestjs/websockets": "^11.1.0",
     "@prisma/client": "^6.16.0",
+    "@stellar/stellar-sdk": "^17.5.0",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.14.2",
+    "dotenv": "^17.0.0",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.2",
     "socket.io": "^4.8.1"

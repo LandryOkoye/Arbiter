@@ -2,6 +2,7 @@ import { Body, Controller, Get, Injectable, Module, Param, Post } from "@nestjs/
 import { ApiProperty, ApiPropertyOptional, ApiTags } from "@nestjs/swagger";
 import { IsArray, IsBoolean, IsEnum, IsInt, IsOptional, IsString, Min } from "class-validator";
 import { PrismaService } from "../prisma/prisma.module";
+import { SorobanTxService } from "../stellar/soroban-tx.service";
 
 enum ComplianceModeDto {
   PERMISSIONLESS = "PERMISSIONLESS",
@@ -107,7 +108,10 @@ export class UpsertPolicyDto {
 
 @Injectable()
 export class PolicyService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly soroban?: SorobanTxService,
+  ) {}
 
   getPolicy(ownerAddress: string) {
     return this.prisma.policyMirror.findUnique({ where: { ownerAddress } });
@@ -210,6 +214,27 @@ export class PolicyService {
     };
   }
 
+  async buildUnsignedPolicyTx(dto: UpsertPolicyDto) {
+    if (!this.soroban) {
+      return { unsignedXdr: "", simulated: false, error: "SorobanTxService unavailable" };
+    }
+    return this.soroban.buildPolicyUpdateTx({
+      ownerAddress: dto.ownerAddress,
+      maxExposurePerAsset7d: dto.maxExposurePerAsset7d,
+      maxTradeSize7d: dto.maxTradeSize7d,
+      dailyVolumeCap7d: dto.dailyVolumeCap7d,
+      maxSlippageBps: dto.maxSlippageBps,
+      maxPegDriftBps: dto.maxPegDriftBps,
+      maxOracleAgeSec: 300,
+      hitlThreshold7d: dto.hitlThreshold7d,
+      approvedVenues: dto.approvedVenues,
+      approvedIssuers: dto.approvedIssuers,
+      approvedChains: dto.approvedChains,
+      complianceMode: dto.complianceMode ?? "PERMISSIONLESS",
+      paused: dto.paused ?? false,
+    });
+  }
+
   async checkPolicy(dto: PolicyCheckDto) {
     const policy = await this.getPolicy(dto.ownerAddress);
     if (!policy) {
@@ -242,6 +267,11 @@ export class PolicyController {
   @Post("tx/update")
   update(@Body() dto: UpsertPolicyDto) {
     return this.policy.upsertPolicy(dto);
+  }
+
+  @Post("tx/build")
+  buildTx(@Body() dto: UpsertPolicyDto) {
+    return this.policy.buildUnsignedPolicyTx(dto);
   }
 }
 

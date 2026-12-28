@@ -1,10 +1,20 @@
 import { PrismaClient } from "@prisma/client";
 import { findTtlBumpCandidates } from "./keeper/ttl.js";
+import { fetchSorobanEvents, submitSorobanTtlBump } from "./watchers/live-sync.js";
 import { pollAxelarGmpStatus } from "./watchers/rails.js";
 
+export interface IndexerConfig {
+  axelarApiUrl: string;
+  stellarRpcUrl: string;
+  stellarNetworkPassphrase: string;
+  contractIds: string[];
+  escrowContractId?: string;
+  keeperSecret?: string;
+}
+
 /**
- * Periodic reconciliation loop syncing rail attestations, checking dual-side parity,
- * and surfacing Soroban TTL keeper bump candidates.
+ * Periodic reconciliation loop syncing rail attestations, persisting Soroban ledger
+ * cursors, checking dual-side parity, and submitting live Soroban TTL bump txs.
  */
 export class IndexerService {
   private timer?: NodeJS.Timeout;
@@ -12,9 +22,22 @@ export class IndexerService {
 
   constructor(
     private readonly prisma: PrismaClient,
-    private readonly axelarApiUrl: string,
+    private readonly cfgOrAxelarUrl: string | IndexerConfig,
     private readonly pollMs = 10_000,
   ) {}
+
+  private get cfg(): IndexerConfig {
+    if (typeof this.cfgOrAxelarUrl === "string") {
+      return {
+        axelarApiUrl: this.cfgOrAxelarUrl,
+        stellarRpcUrl: process.env.STELLAR_RPC_URL ?? "https://soroban-testnet.stellar.org",
+        stellarNetworkPassphrase:
+          process.env.STELLAR_NETWORK_PASSPHRASE ?? "Test SDF Network ; September 2015",
+        contractIds: [],
+      };
+    }
+    return this.cfgOrAxelarUrl;
+  }
 
   start() {
     if (this.running) return;
@@ -34,6 +57,9 @@ export class IndexerService {
   }
 
   async tick(currentLedger?: number) {
+    const cfg = this.cfg;
+
+    // 1. Poll Axelar GMP status for in-flight intents.
     const inflight = await this.prisma.intent.findMany({
       where: { state: "LEG_DISPATCHED", axelarMessageId: { not: null } },
       take: 25,
@@ -42,7 +68,7 @@ export class IndexerService {
     for (const intent of inflight) {
       if (!intent.axelarMessageId) continue;
       const update = await pollAxelarGmpStatus({
-        apiUrl: this.axelarApiUrl,
+        apiUrl: cfg.axelarApiUrl,
         txHashOrMessageId: intent.axelarMessageId,
       });
       if (update.subStep !== "UNKNOWN") {
@@ -58,7 +84,42 @@ export class IndexerService {
       }
     }
 
-    if (currentLedger !== undefined) {
+    // 2. Persist Soroban Protocol 30 event cursor & fetch new events.
+    let activeLedger = currentLedger;
+    if (cfg.contractIds.length > 0) {
+      const cursorKey = "stellar:testnet";
+      const existing = await this.prisma.indexerCursor.findUnique({ where: { source: cursorKey } });
+      const startLedger = existing ? Number(existing.lastLedger) + 1 : 0;
+      if (startLedger > 0) {
+        try {
+          const evRes = await fetchSorobanEvents({
+            rpcUrl: cfg.stellarRpcUrl,
+            contractIds: cfg.contractIds,
+            startLedger,
+          });
+          activeLedger = evRes.latestLedger;
+          await this.prisma.indexerCursor.upsert({
+            where: { source: cursorKey },
+            update: { lastLedger: BigInt(evRes.latestLedger), updatedAtMs: BigInt(Date.now()) },
+            create: {
+              source: cursorKey,
+              lastLedger: BigInt(evRes.latestLedger),
+              updatedAtMs: BigInt(Date.now()),
+            },
+          });
+          if (evRes.events.length > 0) {
+            console.log(
+              `[arbiter-indexer] Indexed ${evRes.events.length} Soroban events (ledger=${evRes.latestLedger})`,
+            );
+          }
+        } catch (err) {
+          console.warn("[arbiter-indexer] Soroban event poll skipped:", (err as Error).message);
+        }
+      }
+    }
+
+    // 3. TTL keeper: detect entries approaching ~120d threshold and auto-bump if keeper key set.
+    if (activeLedger !== undefined) {
       const ttlRows = await this.prisma.ttlEntry.findMany({ take: 200 });
       const candidates = findTtlBumpCandidates(
         ttlRows.map((r) => ({
@@ -68,10 +129,28 @@ export class IndexerService {
           storageType: r.storageType === "instance" ? "instance" : "persistent",
           liveUntilLedger: r.liveUntilLedger,
         })),
-        currentLedger,
+        activeLedger,
       );
       if (candidates.length > 0) {
         console.log(`[arbiter-indexer] ${candidates.length} Soroban entries need extend_ttl bump`);
+        if (cfg.keeperSecret && cfg.escrowContractId) {
+          for (const c of candidates) {
+            if (c.storageType === "instance") {
+              try {
+                const hash = await submitSorobanTtlBump({
+                  rpcUrl: cfg.stellarRpcUrl,
+                  networkPassphrase: cfg.stellarNetworkPassphrase,
+                  keeperSecret: cfg.keeperSecret,
+                  contractId: c.contractId,
+                  method: "bump_instance",
+                });
+                console.log(`[arbiter-indexer] Bumped instance TTL ${c.keyLabel} (tx=${hash})`);
+              } catch (err) {
+                console.warn(`[arbiter-indexer] TTL bump failed for ${c.keyLabel}:`, (err as Error).message);
+              }
+            }
+          }
+        }
       }
     }
   }

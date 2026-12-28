@@ -239,3 +239,12 @@ model RailJob {
 
   @@index([status, runAfter])
 }
+
+model IndexerCursor {
+  id           String   @id @default(cuid())
+  source       String   @unique // e.g. "stellar:testnet", "evm:base-sepolia"
+  lastLedger   BigInt   @default(0)
+  lastTxCursor String?
+  updatedAtMs  BigInt
+  updatedAt    DateTime @updatedAt
+}
