@@ -71,55 +71,99 @@ export class AgentRunner {
       }
     }
 
-    // Timeout guardian: transition expired LEG_DISPATCHED intents to TIMED_OUT (+ on-chain invoke if live).
+    // Timeout guardian: only record states confirmed on-chain. A confirmed timeout
+    // persists TIMED_OUT so the next tick resumes directly at refund.
     const inflight = await this.prisma.intent.findMany({
-      where: { state: "LEG_DISPATCHED" },
+      where: {
+        state: { in: ["INTENT_CREATED", "AUCTION_OPEN", "LEG_DISPATCHED", "TIMED_OUT"] },
+      },
       take: 25,
     });
     const nowMs = Date.now();
     for (const intent of inflight) {
-      if (shouldTriggerTimeoutRefund(Number(intent.deadlineMs), nowMs)) {
-        let txHash: string | null = null;
-        if (this.sorobanExecutor && intent.stellarTxHash) {
-          txHash = await this.sorobanExecutor.timeoutIntent(intent.intentId);
-          await this.sorobanExecutor.refundIntent(intent.intentId);
-        }
-        const nextState = txHash ? "REFUNDED" : "TIMED_OUT";
-        await this.prisma.intent.update({
-          where: { intentId: intent.intentId },
-          data: { state: nextState, updatedAtMs: BigInt(nowMs) },
-        });
-        await this.prisma.intentEvent.create({
-          data: {
-            intentId: intent.intentId,
-            state: nextState,
-            step: "TIMEOUT_GUARDIAN",
-            txHash,
-            message: txHash
-              ? `Deadline exceeded — executed on-chain timeout & refund (tx=${txHash})`
-              : "Deadline exceeded without fill proof — ready for auto-refund",
-            source: "agent",
-            observedMs: BigInt(nowMs),
-          },
-        });
+      if (!shouldTriggerTimeoutRefund(Number(intent.deadlineMs), nowMs)) continue;
+      try {
+        await this.processTimeoutGuardian(intent, nowMs);
+      } catch (err) {
+        console.error(`[arbiter-agent] Timeout guardian failed for ${intent.intentId}:`, err);
       }
     }
+  }
+
+  private async processTimeoutGuardian(
+    intent: { intentId: string; state: string; stellarTxHash?: string | null },
+    nowMs: number,
+  ) {
+    if (!this.sorobanExecutor || !intent.stellarTxHash) return;
+
+    if (
+      intent.state === "TIMED_OUT" ||
+      intent.state === "INTENT_CREATED" ||
+      intent.state === "AUCTION_OPEN"
+    ) {
+      await this.refundAndRecord(intent.intentId, nowMs, intent.state);
+      return;
+    }
+
+    const timeoutTxHash = await this.sorobanExecutor.timeoutIntent(intent.intentId);
+    await this.prisma.intent.update({
+      where: { intentId: intent.intentId },
+      data: { state: "TIMED_OUT", updatedAtMs: BigInt(nowMs) },
+    });
+    await this.prisma.intentEvent.create({
+      data: {
+        intentId: intent.intentId,
+        state: "TIMED_OUT",
+        step: "TIMEOUT_GUARDIAN",
+        txHash: timeoutTxHash,
+        message: `Deadline exceeded — timeout confirmed on-chain (tx=${timeoutTxHash})`,
+        source: "agent",
+        observedMs: BigInt(nowMs),
+      },
+    });
+
+    await this.refundAndRecord(intent.intentId, nowMs, intent.state);
+  }
+
+  private async refundAndRecord(intentId: string, nowMs: number, viaState: string) {
+    if (!this.sorobanExecutor) return;
+    const txHash = await this.sorobanExecutor.refundIntent(intentId);
+    await this.prisma.intent.update({
+      where: { intentId },
+      data: { state: "REFUNDED", updatedAtMs: BigInt(nowMs) },
+    });
+    await this.prisma.intentEvent.create({
+      data: {
+        intentId,
+        state: "REFUNDED",
+        step: "TIMEOUT_GUARDIAN",
+        txHash,
+        message:
+          viaState === "LEG_DISPATCHED"
+            ? `Deadline exceeded — timeout & refund confirmed on-chain (tx=${txHash})`
+            : `Deadline exceeded — refund confirmed on-chain (tx=${txHash})`,
+        source: "agent",
+        observedMs: BigInt(nowMs),
+      },
+    });
   }
 
   private async processJob(intentId: string, step: string) {
     const nowMs = BigInt(Date.now());
     if (step === "OPEN_AUCTION") {
+      const row = await this.prisma.intent.findUnique({ where: { intentId } });
+      if (!row || row.state !== "INTENT_CREATED") return;
+
       let txHash: string | null = null;
-      if (this.sorobanExecutor) {
-        const row = await this.prisma.intent.findUnique({ where: { intentId } });
-        if (row?.stellarTxHash) {
-          txHash = await this.sorobanExecutor.openAuction(intentId);
-        }
+      if (this.sorobanExecutor && row.stellarTxHash) {
+        txHash = await this.sorobanExecutor.openAuction(intentId);
       }
-      await this.prisma.intent.update({
-        where: { intentId },
+      const updated = await this.prisma.intent.updateMany({
+        where: { intentId, state: "INTENT_CREATED" },
         data: { state: "AUCTION_OPEN", updatedAtMs: nowMs },
       });
+      if (updated.count === 0) return;
+
       await this.prisma.intentEvent.create({
         data: {
           intentId,
@@ -134,6 +178,9 @@ export class AgentRunner {
         },
       });
     } else if (step === "DISPATCH_DIRECT_ROUTE" && this.sorobanExecutor) {
+      const row = await this.prisma.intent.findUnique({ where: { intentId } });
+      if (!row || row.state !== "AUCTION_OPEN") return;
+
       const txHash = await this.sorobanExecutor.dispatchDirectRoute(intentId);
       await this.prisma.intent.update({
         where: { intentId },

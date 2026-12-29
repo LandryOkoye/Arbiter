@@ -42,6 +42,36 @@ export interface SorobanExecutorConfig {
   escrowContractId: string;
   cctpTokenMessengerId: string;
   usdcSacId: string;
+  confirmationAttempts?: number;
+  confirmationPollMs?: number;
+}
+
+export interface SorobanConfirmationOptions {
+  attempts?: number;
+  intervalMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export async function waitForSorobanConfirmation(
+  server: Pick<rpc.Server, "getTransaction">,
+  hash: string,
+  opts: SorobanConfirmationOptions = {},
+): Promise<void> {
+  const attempts = opts.attempts ?? 20;
+  const intervalMs = opts.intervalMs ?? 1500;
+  const sleep =
+    opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+
+  for (let i = 0; i < attempts; i++) {
+    await sleep(intervalMs);
+    const res = await server.getTransaction(hash);
+    if (res.status === "SUCCESS") return;
+    if (res.status === "FAILED") {
+      throw new Error(`Soroban transaction reverted (tx=${hash})`);
+    }
+  }
+
+  throw new Error(`Soroban transaction was not confirmed after ${attempts} polls (tx=${hash})`);
 }
 
 /**
@@ -78,14 +108,13 @@ export class LiveSorobanExecutor {
       throw new Error(`Soroban ${method} failed: ${sent.errorResult?.toXDR("base64") ?? "unknown"}`);
     }
 
-    // Poll briefly for confirmation
-    for (let i = 0; i < 20; i++) {
-      await new Promise((r) => setTimeout(r, 1500));
-      const res = await this.server.getTransaction(sent.hash);
-      if (res.status === "SUCCESS") return sent.hash;
-      if (res.status === "FAILED") {
-        throw new Error(`Soroban ${method} reverted (tx=${sent.hash})`);
-      }
+    try {
+      await waitForSorobanConfirmation(this.server, sent.hash, {
+        attempts: this.cfg.confirmationAttempts,
+        intervalMs: this.cfg.confirmationPollMs,
+      });
+    } catch (err) {
+      throw new Error(`Soroban ${method} failed: ${(err as Error).message}`);
     }
     return sent.hash;
   }
