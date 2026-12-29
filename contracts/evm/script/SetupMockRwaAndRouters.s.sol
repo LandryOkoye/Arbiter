@@ -10,7 +10,7 @@ import {MockERC20} from "../src/mocks/MockERC20.sol";
 import {ParityGuard} from "../src/libraries/ParityGuard.sol";
 
 /// @notice Deploys mock bAAPL on Base Sepolia, redeploys ArbiterDestRouter &
-///         SolverSettlementRouter with `srcRouter = address(messageBridge)` parity,
+///         SolverSettlementRouter with canonical 244-byte FillProof routing,
 ///         re-wires the existing AxelarGmpBridgeAdapter & MockRwaSwapAdapter, and
 ///         revokes superseded routers.
 contract SetupMockRwaAndRouters is Script {

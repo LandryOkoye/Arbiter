@@ -4,14 +4,14 @@ pragma solidity ^0.8.30;
 import {IMessageBridge} from "./interfaces/IMessageBridge.sol";
 import {ISwapAdapter} from "./interfaces/ISwapAdapter.sol";
 import {DecimalNorm} from "./libraries/DecimalNorm.sol";
+import {FillProofCodec} from "./libraries/FillProofCodec.sol";
 import {ParityGuard} from "./libraries/ParityGuard.sol";
 import {SafeERC20Lite} from "./libraries/SafeERC20Lite.sol";
 
 /// @title ArbiterDestRouter
 /// @notice Gear B lightweight destination router on Base Sepolia / EVM L2s.
 ///         Accepts USDC/USDT0 (6d), executes swaps via allowlisted local DEX/RFQ adapters,
-///         normalizes output to Stellar 7 decimals with explicit dust tracking, and dispatches
-///         a canonical FillProof back to Soroban via IMessageBridge (Axelar GMP in M1).
+///         and dispatches a canonical 244-byte FillProof back to Soroban via IMessageBridge.
 contract ArbiterDestRouter is ParityGuard {
     using SafeERC20Lite for address;
 
@@ -30,6 +30,8 @@ contract ArbiterDestRouter is ParityGuard {
     error DeadlineExpired();
     error SlippageExceeded(uint256 amountOut, uint256 minOut);
     error TokenDecimalsNotSet(address token);
+    error AmountTooLarge();
+    error InvalidChainName();
 
     event CallerUpdated(address indexed caller, bool allowed);
     event VenueUpdated(address indexed venue, bool allowed);
@@ -54,6 +56,8 @@ contract ArbiterDestRouter is ParityGuard {
         ParityConfig memory initialParity
     ) ParityGuard(initialOwner, initialParity) {
         if (messageBridge_ == address(0)) revert ZeroAddress();
+        uint256 chainLen = bytes(chainName_).length;
+        if (chainLen == 0 || chainLen > 32) revert InvalidChainName();
         chainName = chainName_;
         messageBridge = IMessageBridge(messageBridge_);
     }
@@ -89,7 +93,6 @@ contract ArbiterDestRouter is ParityGuard {
         address venueAdapter;
         bytes swapData;
         uint64 deadlineSec;
-        uint256 feePaid7d;
     }
 
     function executeSwapAndProve(SwapAndProveParams calldata p)
@@ -103,6 +106,7 @@ contract ArbiterDestRouter is ParityGuard {
         if (processedIntents[p.intentId]) revert IntentAlreadyProcessed(p.intentId);
         if (block.timestamp > p.deadlineSec) revert DeadlineExpired();
         if (p.recipient == address(0)) revert ZeroAddress();
+        if (p.amountIn6d > type(uint128).max) revert AmountTooLarge();
 
         uint8 outDec = tokenDecimals[p.tokenOut];
         if (outDec == 0) revert TokenDecimalsNotSet(p.tokenOut);
@@ -119,6 +123,7 @@ contract ArbiterDestRouter is ParityGuard {
             p.tokenIn, p.amountIn6d, p.tokenOut, p.minOutRaw, p.recipient, p.swapData
         );
         if (amountOutRaw < p.minOutRaw) revert SlippageExceeded(amountOutRaw, p.minOutRaw);
+        if (amountOutRaw > type(uint128).max) revert AmountTooLarge();
 
         // Reset leftover approval for safety.
         p.tokenIn.safeApprove(p.venueAdapter, 0);
@@ -126,26 +131,19 @@ contract ArbiterDestRouter is ParityGuard {
         (normalizedOut7d, dustRaw) = DecimalNorm.normalize(amountOutRaw, outDec, 7);
 
         uint64 nonce = ++proofNonce;
-        bytes32 payloadHash = keccak256(
-            abi.encode(p.intentId, chainName, address(this), p.tokenOut, p.amountIn6d, amountOutRaw, normalizedOut7d, nonce)
-        );
-
         IMessageBridge.FillProof memory proof = IMessageBridge.FillProof({
             intentId: p.intentId,
-            destChain: chainName,
-            // Match the canonical bridge sender allowlisted on Soroban `messaging-adapter`.
-            srcRouter: address(messageBridge),
+            chain: bytes32(bytes(chainName)),
+            router: address(this),
             tokenOut: p.tokenOut,
-            amountIn6d: p.amountIn6d,
-            amountOutRaw: amountOutRaw,
-            normalizedOut7d: normalizedOut7d,
-            dustRaw: dustRaw,
-            solver: msg.sender,
-            feePaid7d: p.feePaid7d,
+            recipient: p.recipient,
+            filler: msg.sender,
+            amountIn6d: uint128(p.amountIn6d),
+            amountOutRaw: uint128(amountOutRaw),
             filledAtSec: uint64(block.timestamp),
-            nonce: nonce,
-            payloadHash: payloadHash
+            nonce: nonce
         });
+        bytes32 payloadHash = FillProofCodec.payloadHash(proof);
 
         messageBridge.sendFillProof{value: msg.value}(proof);
 

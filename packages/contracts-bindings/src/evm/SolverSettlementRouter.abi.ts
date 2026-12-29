@@ -130,11 +130,6 @@ export const SolverSettlementRouterAbi = [
             "name": "deadlineSec",
             "type": "uint64",
             "internalType": "uint64"
-          },
-          {
-            "name": "feePaid7d",
-            "type": "uint256",
-            "internalType": "uint256"
           }
         ]
       }
@@ -593,6 +588,11 @@ export const SolverSettlementRouterAbi = [
   },
   {
     "type": "error",
+    "name": "AmountTooLarge",
+    "inputs": []
+  },
+  {
+    "type": "error",
     "name": "AssetPaused",
     "inputs": [
       {
@@ -625,7 +625,22 @@ export const SolverSettlementRouterAbi = [
   },
   {
     "type": "error",
+    "name": "InvalidAddress",
+    "inputs": []
+  },
+  {
+    "type": "error",
     "name": "InvalidAmount",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "InvalidChain",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "InvalidChainName",
     "inputs": []
   },
   {

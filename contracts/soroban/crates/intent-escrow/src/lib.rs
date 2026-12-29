@@ -1,12 +1,13 @@
 #![no_std]
 
 use arbiter_common::{
-    extend_instance_ttl, extend_persistent_ttl, ArbiterError, AssetProvenance, ExecutionGear,
-    FillProof, IntentSummary, NavSnapshot, ParityConfig, PolicyCheckResult, SagaState,
+    decode_fill_proof, extend_instance_ttl, extend_persistent_ttl, is_canonical_evm_address_bytes32,
+    normalize_7_to_6, normalize_decimals, ArbiterError, AssetProvenance, ExecutionGear, FillProof,
+    IntentSummary, NavSnapshot, ParityConfig, PolicyCheckResult, SagaState,
 };
 use soroban_sdk::{
-    contract, contractclient, contractevent, contractimpl, contracttype, Address, BytesN, Env,
-    String,
+    contract, contractclient, contractevent, contractimpl, contracttype, Address, Bytes, BytesN,
+    Env, String,
 };
 
 #[contractclient(name = "PolicyClient")]
@@ -104,7 +105,7 @@ pub trait LedgerInterface {
 
 #[contractclient(name = "MessagingClient")]
 pub trait MessagingInterface {
-    fn verify_and_consume_proof(env: Env, proof: FillProof) -> Result<bool, ArbiterError>;
+    fn verify_and_consume_proof(env: Env, payload: Bytes) -> Result<FillProof, ArbiterError>;
 }
 
 #[contracttype]
@@ -114,7 +115,8 @@ pub struct IntentState {
     pub owner: Address,
     pub caller: Address,
     pub dest_chain: String,
-    pub dest_recipient: String,
+    pub dest_recipient: BytesN<32>,
+    pub expected_filler: BytesN<32>,
     pub asset_id: String,
     pub amount_in_7d: i128,
     pub benchmark_price_7d: i128,
@@ -135,7 +137,7 @@ pub struct CreateIntentParams {
     pub owner: Address,
     pub caller: Address,
     pub dest_chain: String,
-    pub dest_recipient: String,
+    pub dest_recipient: BytesN<32>,
     pub asset_id: String,
     pub venue: String,
     pub issuer: String,
@@ -159,6 +161,9 @@ pub struct DepsConfig {
     pub ledger: Address,
     pub messaging: Address,
     pub direct_executor: Address,
+    pub direct_executor_evm: BytesN<32>,
+    pub solver_router_evm: BytesN<32>,
+    pub dest_router_evm: BytesN<32>,
 }
 
 #[contracttype]
@@ -168,6 +173,7 @@ pub enum EscrowDataKey {
     Operator,
     Deps,
     Parity,
+    TokenDecimals(BytesN<32>),
     Intent(BytesN<32>),
 }
 
@@ -259,6 +265,12 @@ impl IntentEscrowContract {
             return Err(ArbiterError::AlreadyInitialized);
         }
         admin.require_auth();
+        if !is_canonical_evm_address_bytes32(&deps_cfg.direct_executor_evm)
+            || !is_canonical_evm_address_bytes32(&deps_cfg.solver_router_evm)
+            || !is_canonical_evm_address_bytes32(&deps_cfg.dest_router_evm)
+        {
+            return Err(ArbiterError::InvalidProof);
+        }
         env.storage().instance().set(&EscrowDataKey::Admin, &admin);
         env.storage()
             .instance()
@@ -290,6 +302,33 @@ impl IntentEscrowContract {
             .ok_or(ArbiterError::NotInitialized)
     }
 
+    pub fn set_token_decimals(
+        env: Env,
+        token: BytesN<32>,
+        decimals: u32,
+    ) -> Result<(), ArbiterError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&EscrowDataKey::Admin)
+            .ok_or(ArbiterError::NotInitialized)?;
+        admin.require_auth();
+        if !is_canonical_evm_address_bytes32(&token) || decimals > 18 {
+            return Err(ArbiterError::InvalidAmount);
+        }
+        let key = EscrowDataKey::TokenDecimals(token);
+        env.storage().persistent().set(&key, &decimals);
+        extend_persistent_ttl(&env, &key);
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    pub fn get_token_decimals(env: Env, token: BytesN<32>) -> Option<u32> {
+        env.storage()
+            .persistent()
+            .get(&EscrowDataKey::TokenDecimals(token))
+    }
+
     /// Step 1: Validate Policy & Risk Passport (incl. HITL), unwind idle yield if needed, lock USDC.
     pub fn create_intent(env: Env, params: CreateIntentParams) -> Result<(), ArbiterError> {
         params.caller.require_auth();
@@ -299,6 +338,12 @@ impl IntentEscrowContract {
         }
         if params.amount_in_7d <= 0 || params.min_out_raw <= 0 || params.ttl_sec == 0 {
             return Err(ArbiterError::InvalidAmount);
+        }
+        if params.amount_in_7d % 10 != 0 {
+            return Err(ArbiterError::InvalidAmount);
+        }
+        if !is_canonical_evm_address_bytes32(&params.dest_recipient) {
+            return Err(ArbiterError::InvalidProof);
         }
 
         let key = EscrowDataKey::Intent(params.intent_id.clone());
@@ -353,6 +398,7 @@ impl IntentEscrowContract {
             caller: params.caller,
             dest_chain: params.dest_chain.clone(),
             dest_recipient: params.dest_recipient,
+            expected_filler: BytesN::from_array(&env, &[0u8; 32]),
             asset_id: params.asset_id.clone(),
             amount_in_7d: params.amount_in_7d,
             benchmark_price_7d: params.benchmark_price_7d,
@@ -444,6 +490,7 @@ impl IntentEscrowContract {
         solver_payout_addr: Address,
         solver_label: String,
         promised_out_raw: i128,
+        expected_filler: BytesN<32>,
     ) -> Result<(), ArbiterError> {
         let operator: Address = env
             .storage()
@@ -468,10 +515,14 @@ impl IntentEscrowContract {
         if promised_out_raw < st.min_out_raw {
             return Err(ArbiterError::BenchmarkNotBeaten);
         }
+        if !is_canonical_evm_address_bytes32(&expected_filler) {
+            return Err(ArbiterError::InvalidProof);
+        }
 
         st.state = SagaState::LegDispatched;
         st.gear = ExecutionGear::SolverAuction;
         st.settlement_recipient = solver_payout_addr;
+        st.expected_filler = expected_filler;
         env.storage().persistent().set(&key, &st);
         extend_persistent_ttl(&env, &key);
 
@@ -521,6 +572,7 @@ impl IntentEscrowContract {
         st.state = SagaState::LegDispatched;
         st.gear = ExecutionGear::DirectRoute;
         st.settlement_recipient = d.direct_executor.clone();
+        st.expected_filler = d.direct_executor_evm.clone();
         env.storage().persistent().set(&key, &st);
         extend_persistent_ttl(&env, &key);
 
@@ -542,8 +594,9 @@ impl IntentEscrowContract {
         Ok(())
     }
 
-    /// Step 4: Verify cross-chain `FillProof`, enforce `min_out_raw`, release escrow (`LEG_DISPATCHED -> SETTLED`).
-    pub fn settle_intent(env: Env, proof: FillProof) -> Result<(), ArbiterError> {
+    /// Step 4: Decode and verify the canonical 244-byte cross-chain `FillProof`, enforce
+    /// router/filler/recipient/chain/amount checks, release escrow (`LEG_DISPATCHED -> SETTLED`).
+    pub fn settle_intent(env: Env, payload: Bytes) -> Result<(), ArbiterError> {
         let operator: Address = env
             .storage()
             .instance()
@@ -551,6 +604,7 @@ impl IntentEscrowContract {
             .ok_or(ArbiterError::NotInitialized)?;
         operator.require_auth();
 
+        let proof = decode_fill_proof(&env, &payload)?;
         let key = EscrowDataKey::Intent(proof.intent_id.clone());
         let mut st: IntentState = env
             .storage()
@@ -558,15 +612,47 @@ impl IntentEscrowContract {
             .get(&key)
             .ok_or(ArbiterError::IntentNotFound)?;
         transition(st.state, SagaState::Settled)?;
-        if env.ledger().timestamp() > st.deadline_sec {
+        if proof.filled_at_sec > st.deadline_sec {
             return Err(ArbiterError::IntentExpired);
+        }
+        if proof.chain != st.dest_chain {
+            return Err(ArbiterError::InvalidProof);
+        }
+        if proof.recipient != st.dest_recipient || proof.filler != st.expected_filler {
+            return Err(ArbiterError::InvalidProof);
+        }
+
+        let d = deps(&env)?;
+        let expected_router = match st.gear {
+            ExecutionGear::SolverAuction => &d.solver_router_evm,
+            ExecutionGear::DirectRoute => &d.dest_router_evm,
+        };
+        if proof.router != *expected_router {
+            return Err(ArbiterError::InvalidProof);
+        }
+
+        let expected_in_6d = normalize_7_to_6(st.amount_in_7d)?.amount;
+        if proof.amount_in_6d != expected_in_6d {
+            return Err(ArbiterError::InvalidProof);
         }
         if proof.amount_out_raw < st.min_out_raw {
             return Err(ArbiterError::SlippageExceeded);
         }
 
-        let d = deps(&env)?;
-        MessagingClient::new(&env, &d.messaging).verify_and_consume_proof(&proof);
+        let decimals: u32 = env
+            .storage()
+            .persistent()
+            .get(&EscrowDataKey::TokenDecimals(proof.token.clone()))
+            .ok_or(ArbiterError::InvalidAmount)?;
+        let normalized = normalize_decimals(proof.amount_out_raw, decimals, 7)?;
+
+        let payload_hash: BytesN<32> = env.crypto().keccak256(&payload).into();
+        let verified = MessagingClient::new(&env, &d.messaging)
+            .verify_and_consume_proof(&payload);
+        if verified != proof {
+            return Err(ArbiterError::InvalidProof);
+        }
+
         VaultClient::new(&env, &d.vault).release_escrow(
             &st.intent_id,
             &st.settlement_recipient,
@@ -579,19 +665,19 @@ impl IntentEscrowContract {
 
         LedgerClient::new(&env, &d.ledger).mark_settled(
             &st.intent_id,
-            &proof.payload_hash,
+            &payload_hash,
             &proof.amount_out_raw,
-            &proof.normalized_out_7d,
-            &proof.fee_paid_7d,
-            &proof.dust_7d,
+            &normalized.amount,
+            &0,
+            &normalized.dust,
         );
         extend_instance_ttl(&env);
 
         IntentSettledSagaEvent {
             intent_id: st.intent_id,
             realized_out_raw: proof.amount_out_raw,
-            normalized_out_7d: proof.normalized_out_7d,
-            dust_7d: proof.dust_7d,
+            normalized_out_7d: normalized.amount,
+            dust_7d: normalized.dust,
         }
         .publish(&env);
         Ok(())
@@ -683,6 +769,7 @@ impl IntentEscrowContract {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arbiter_common::encode_fill_proof;
     use clearing_ledger::{ClearingLedgerContract, ClearingLedgerContractClient};
     use messaging_adapter::{AdapterMode, MessagingAdapterContract, MessagingAdapterContractClient};
     use policy_passport::{PolicyConfig, PolicyPassportContract, PolicyPassportContractClient};
@@ -784,9 +871,13 @@ mod tests {
                 ledger: ledger_id.clone(),
                 messaging: msg_id,
                 direct_executor: executor,
+                direct_executor_evm: b32(&env, 0x55),
+                solver_router_evm: b32(&env, 0x77),
+                dest_router_evm: b32(&env, 0x88),
             },
             &parity,
         );
+        escrow.set_token_decimals(&b32(&env, 0x22), &6);
 
         // Extend lifetime via Box::leak strictly for unit test fixture ergonomics
         let env_ref = Box::leak(Box::new(env));
@@ -804,13 +895,19 @@ mod tests {
     extern crate std;
     use std::boxed::Box;
 
+    fn b32(env: &Env, byte: u8) -> BytesN<32> {
+        let mut arr = [0u8; 32];
+        arr[12..].copy_from_slice(&[byte; 20]);
+        BytesN::from_array(env, &arr)
+    }
+
     fn make_params(env: &Env, owner: &Address, id_byte: u8, amount_7d: i128) -> CreateIntentParams {
         CreateIntentParams {
             intent_id: BytesN::from_array(env, &[id_byte; 32]),
             owner: owner.clone(),
             caller: owner.clone(),
             dest_chain: String::from_str(env, "base-sepolia"),
-            dest_recipient: String::from_str(env, "0xuser0001"),
+            dest_recipient: b32(env, 0x33),
             asset_id: String::from_str(env, "bAAPL"),
             venue: String::from_str(env, "uniswap-v3"),
             issuer: String::from_str(env, "backed"),
@@ -833,6 +930,37 @@ mod tests {
         }
     }
 
+    fn valid_gear_a_proof(env: &Env, id: &BytesN<32>) -> FillProof {
+        FillProof {
+            intent_id: id.clone(),
+            chain: String::from_str(env, "base-sepolia"),
+            router: b32(env, 0x77),
+            token: b32(env, 0x22),
+            recipient: b32(env, 0x33),
+            filler: b32(env, 0x44),
+            amount_in_6d: 250_000_000,
+            amount_out_raw: 1_050_000,
+            filled_at_sec: env.ledger().timestamp(),
+            nonce: 1,
+        }
+    }
+
+    fn dispatched_gear_a(id_byte: u8) -> (Fixture<'static>, BytesN<32>) {
+        let f = setup();
+        let params = make_params(&f.env, &f.owner, id_byte, 2_500_000_000);
+        let id = params.intent_id.clone();
+        f.escrow.create_intent(&params);
+        f.escrow.open_auction(&id);
+        f.escrow.select_solver_and_dispatch(
+            &id,
+            &f.solver,
+            &String::from_str(&f.env, "solver-alpha"),
+            &1_050_000,
+            &b32(&f.env, 0x44),
+        );
+        (f, id)
+    }
+
     #[test]
     fn test_gear_a_happy_path_with_yield_unwind() {
         let f = setup();
@@ -849,24 +977,12 @@ mod tests {
             &f.solver,
             &String::from_str(&f.env, "solver-alpha"),
             &1_050_000,
+            &b32(&f.env, 0x44),
         );
 
-        let proof = FillProof {
-            intent_id: id.clone(),
-            dest_chain: String::from_str(&f.env, "base-sepolia"),
-            src_router: String::from_str(&f.env, "0xrouter0001"),
-            token_out: String::from_str(&f.env, "0xbaapl"),
-            amount_in_6d: 250_000_000,
-            amount_out_raw: 1_050_000,
-            normalized_out_7d: 10_500_000,
-            dust_7d: 0,
-            solver: String::from_str(&f.env, "solver-alpha"),
-            fee_paid_7d: 500_000,
-            filled_at_sec: f.env.ledger().timestamp(),
-            nonce: 1,
-            payload_hash: BytesN::from_array(&f.env, &[42u8; 32]),
-        };
-        f.escrow.settle_intent(&proof);
+        let proof = valid_gear_a_proof(&f.env, &id);
+        let payload = encode_fill_proof(&f.env, &proof).unwrap();
+        f.escrow.settle_intent(&payload);
 
         assert_eq!(f.escrow.get_intent(&id).unwrap().state, SagaState::Settled);
         let rec = f.ledger.get_record(&id).unwrap();
@@ -994,6 +1110,7 @@ mod tests {
             &f.solver,
             &String::from_str(&f.env, "solver-alpha"),
             &1_050_000,
+            &b32(&f.env, 0x44),
         );
         assert!(res.is_err());
         assert_eq!(f.escrow.get_intent(&id).unwrap().state, SagaState::AuctionOpen);
@@ -1027,5 +1144,109 @@ mod tests {
         f.policy.approve_hitl(&f.owner, &id);
         f.escrow.create_intent(&params);
         assert_eq!(f.escrow.get_intent(&id).unwrap().state, SagaState::IntentCreated);
+    }
+
+    #[test]
+    fn test_create_intent_rejects_amount_not_divisible_by_ten() {
+        let f = setup();
+        let params = make_params(&f.env, &f.owner, 20, 1_000_000_001);
+        let id = params.intent_id.clone();
+        assert!(f.escrow.try_create_intent(&params).is_err());
+        assert!(f.escrow.get_intent(&id).is_none());
+    }
+
+    #[test]
+    fn test_settle_rejects_proof_field_mismatches() {
+        let (f, id) = dispatched_gear_a(21);
+        let base = valid_gear_a_proof(&f.env, &id);
+
+        let mut wrong_router = base.clone();
+        wrong_router.router = b32(&f.env, 0x88);
+        let payload = encode_fill_proof(&f.env, &wrong_router).unwrap();
+        assert!(f.escrow.try_settle_intent(&payload).is_err());
+
+        let mut wrong_recipient = base.clone();
+        wrong_recipient.recipient = b32(&f.env, 0x99);
+        let payload = encode_fill_proof(&f.env, &wrong_recipient).unwrap();
+        assert!(f.escrow.try_settle_intent(&payload).is_err());
+
+        let mut wrong_filler = base.clone();
+        wrong_filler.filler = b32(&f.env, 0x99);
+        let payload = encode_fill_proof(&f.env, &wrong_filler).unwrap();
+        assert!(f.escrow.try_settle_intent(&payload).is_err());
+
+        let mut wrong_chain = base.clone();
+        wrong_chain.chain = String::from_str(&f.env, "ethereum-sepolia");
+        let payload = encode_fill_proof(&f.env, &wrong_chain).unwrap();
+        assert!(f.escrow.try_settle_intent(&payload).is_err());
+
+        let mut wrong_amount_in = base.clone();
+        wrong_amount_in.amount_in_6d = 249_999_999;
+        let payload = encode_fill_proof(&f.env, &wrong_amount_in).unwrap();
+        assert!(f.escrow.try_settle_intent(&payload).is_err());
+
+        let mut too_late = base.clone();
+        too_late.filled_at_sec = 10_301;
+        let payload = encode_fill_proof(&f.env, &too_late).unwrap();
+        assert!(f.escrow.try_settle_intent(&payload).is_err());
+
+        let mut low_out = base.clone();
+        low_out.amount_out_raw = 999_999;
+        let payload = encode_fill_proof(&f.env, &low_out).unwrap();
+        assert!(f.escrow.try_settle_intent(&payload).is_err());
+
+        let mut unknown_token = base.clone();
+        unknown_token.token = b32(&f.env, 0x99);
+        let payload = encode_fill_proof(&f.env, &unknown_token).unwrap();
+        assert!(f.escrow.try_settle_intent(&payload).is_err());
+
+        assert_eq!(
+            f.escrow.get_intent(&id).unwrap().state,
+            SagaState::LegDispatched
+        );
+    }
+
+    #[test]
+    fn test_direct_route_settles_only_with_dest_router_and_executor_filler() {
+        let f = setup();
+        let params = make_params(&f.env, &f.owner, 22, 1_000_000_000);
+        let id = params.intent_id.clone();
+        f.escrow.create_intent(&params);
+        f.escrow.open_auction(&id);
+        f.env.ledger().set_timestamp(10_040);
+        f.escrow.dispatch_direct_route(&id);
+
+        let proof = FillProof {
+            intent_id: id.clone(),
+            chain: String::from_str(&f.env, "base-sepolia"),
+            router: b32(&f.env, 0x88),
+            token: b32(&f.env, 0x22),
+            recipient: b32(&f.env, 0x33),
+            filler: b32(&f.env, 0x55),
+            amount_in_6d: 100_000_000,
+            amount_out_raw: 1_050_000,
+            filled_at_sec: f.env.ledger().timestamp(),
+            nonce: 1,
+        };
+        let payload = encode_fill_proof(&f.env, &proof).unwrap();
+        f.escrow.settle_intent(&payload);
+        assert_eq!(f.escrow.get_intent(&id).unwrap().state, SagaState::Settled);
+        let rec = f.ledger.get_record(&id).unwrap();
+        assert_eq!(rec.realized_out_7d, 10_500_000);
+        assert_eq!(rec.fee_paid_7d, 0);
+        assert_eq!(rec.dust_7d, 0);
+
+        let f2 = setup();
+        let p2 = make_params(&f2.env, &f2.owner, 23, 1_000_000_000);
+        let id2 = p2.intent_id.clone();
+        f2.escrow.create_intent(&p2);
+        f2.escrow.open_auction(&id2);
+        f2.env.ledger().set_timestamp(10_040);
+        f2.escrow.dispatch_direct_route(&id2);
+        let mut wrong_router = proof;
+        wrong_router.intent_id = id2;
+        wrong_router.router = b32(&f2.env, 0x77);
+        let payload2 = encode_fill_proof(&f2.env, &wrong_router).unwrap();
+        assert!(f2.escrow.try_settle_intent(&payload2).is_err());
     }
 }

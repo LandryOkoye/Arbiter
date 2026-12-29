@@ -196,6 +196,16 @@ export class LiveSorobanExecutor {
     ]);
   }
 
+  settleIntent(payloadHex: string) {
+    const clean = payloadHex.replace(/^0x/, "");
+    if (clean.length !== 488 || !/^[0-9a-fA-F]+$/.test(clean)) {
+      throw new Error("settleIntent expects a 244-byte canonical FillProof payload");
+    }
+    return this.invoke(this.cfg.escrowContractId, "settle_intent", [
+      xdr.ScVal.scvBytes(Buffer.from(clean, "hex")),
+    ]);
+  }
+
   /**
    * Matches live Circle CCTP V2 Stellar Testnet `TokenMessengerMinter::deposit_for_burn`.
    */
@@ -280,7 +290,6 @@ export class LiveBaseSepoliaExecutor {
     venueAdapter: Hex;
     swapData?: Hex;
     deadlineSec: bigint;
-    feePaid7d: bigint;
     nativeGasValueWei?: bigint;
   }): Promise<Hex> {
     if (!this.cfg.destRouter) {
@@ -301,7 +310,6 @@ export class LiveBaseSepoliaExecutor {
           venueAdapter: params.venueAdapter,
           swapData: params.swapData ?? "0x",
           deadlineSec: params.deadlineSec,
-          feePaid7d: params.feePaid7d,
         },
       ],
       value: params.nativeGasValueWei ?? 0n,

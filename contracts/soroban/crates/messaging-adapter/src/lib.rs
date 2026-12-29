@@ -1,6 +1,8 @@
 #![no_std]
 
-use arbiter_common::{extend_instance_ttl, extend_persistent_ttl, ArbiterError, FillProof};
+use arbiter_common::{
+    decode_fill_proof, extend_instance_ttl, extend_persistent_ttl, ArbiterError, FillProof,
+};
 use soroban_sdk::{
     contract, contractclient, contractevent, contractimpl, contracttype, Address, Bytes, BytesN,
     Env, String,
@@ -40,7 +42,14 @@ pub enum MsgDataKey {
     AxelarGateway,
     AllowedSourceRouter(String), // chain_name -> router_address (lowercase hex string)
     ConsumedProof(BytesN<32>),   // intent_id -> proof payload_hash (replay guard)
-    AxelarApproved(BytesN<32>),  // payload_hash -> message_id (written ONLY by gateway CPI)
+    AxelarApproved(BytesN<32>),  // payload_hash -> ApprovalRecord (written ONLY after gateway CPI)
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AxelarApprovalRecord {
+    pub source_chain: String,
+    pub message_id: String,
 }
 
 #[contractevent]
@@ -48,8 +57,8 @@ pub enum MsgDataKey {
 pub struct FillProofVerifiedEvent {
     #[topic]
     pub intent_id: BytesN<32>,
-    pub dest_chain: String,
-    pub normalized_out_7d: i128,
+    pub chain: String,
+    pub amount_out_raw: i128,
     pub nonce: u64,
 }
 
@@ -188,6 +197,11 @@ impl MessagingAdapterContract {
             return Err(ArbiterError::InvalidProof);
         }
 
+        let proof = decode_fill_proof(&env, &payload)?;
+        if proof.chain != source_chain {
+            return Err(ArbiterError::InvalidProof);
+        }
+
         let payload_hash: BytesN<32> = env.crypto().keccak256(&payload).into();
         Self::validate_and_record_approval(
             &env,
@@ -250,7 +264,11 @@ impl MessagingAdapterContract {
         }
 
         let key = MsgDataKey::AxelarApproved(payload_hash.clone());
-        env.storage().persistent().set(&key, &message_id);
+        let record = AxelarApprovalRecord {
+            source_chain: source_chain.clone(),
+            message_id: message_id.clone(),
+        };
+        env.storage().persistent().set(&key, &record);
         extend_persistent_ttl(env, &key);
         extend_instance_ttl(env);
 
@@ -264,11 +282,15 @@ impl MessagingAdapterContract {
         Ok(())
     }
 
-    /// Verify and consume a cross-chain `FillProof` (prevents replays via Persistent storage).
-    /// - `AdapterMode::AxelarGmp`: requires `payload_hash` to have been validated via Axelar
-    ///   Gateway `validate_message` CPI (zero operator trust).
+    /// Decode and consume a canonical 244-byte `FillProof` payload (prevents replays via
+    /// Persistent storage and returns the decoded proof for escrow verification).
+    /// - `AdapterMode::AxelarGmp`: requires a gateway-validated approval whose stored source chain
+    ///   matches the decoded chain and whose hash matches `keccak256(payload)`.
     /// - `AdapterMode::Mock`: requires `operator.require_auth()` for unit tests / local dry-runs.
-    pub fn verify_and_consume_proof(env: Env, proof: FillProof) -> Result<bool, ArbiterError> {
+    pub fn verify_and_consume_proof(
+        env: Env,
+        payload: Bytes,
+    ) -> Result<FillProof, ArbiterError> {
         let coordinator: Address = env
             .storage()
             .instance()
@@ -276,22 +298,13 @@ impl MessagingAdapterContract {
             .ok_or(ArbiterError::NotInitialized)?;
         coordinator.require_auth();
 
+        let proof = decode_fill_proof(&env, &payload)?;
         let proof_key = MsgDataKey::ConsumedProof(proof.intent_id.clone());
         if env.storage().persistent().has(&proof_key) {
             return Err(ArbiterError::ReplayDetected);
         }
 
-        // Source router allowlist check (dual-side parity).
-        let router_key = MsgDataKey::AllowedSourceRouter(proof.dest_chain.clone());
-        let expected_router: String = env
-            .storage()
-            .persistent()
-            .get(&router_key)
-            .ok_or(ArbiterError::ChainNotSupported)?;
-        if proof.src_router != expected_router {
-            return Err(ArbiterError::InvalidProof);
-        }
-
+        let payload_hash: BytesN<32> = env.crypto().keccak256(&payload).into();
         let mode: AdapterMode = env
             .storage()
             .instance()
@@ -299,8 +312,13 @@ impl MessagingAdapterContract {
             .unwrap_or(AdapterMode::Mock);
         match mode {
             AdapterMode::AxelarGmp => {
-                let approved_key = MsgDataKey::AxelarApproved(proof.payload_hash.clone());
-                if !env.storage().persistent().has(&approved_key) {
+                let approved_key = MsgDataKey::AxelarApproved(payload_hash.clone());
+                let approval: AxelarApprovalRecord = env
+                    .storage()
+                    .persistent()
+                    .get(&approved_key)
+                    .ok_or(ArbiterError::InvalidProof)?;
+                if approval.source_chain != proof.chain {
                     return Err(ArbiterError::InvalidProof);
                 }
             }
@@ -314,24 +332,24 @@ impl MessagingAdapterContract {
             }
         }
 
-        if proof.amount_out_raw <= 0 || proof.normalized_out_7d <= 0 {
+        if proof.amount_in_6d <= 0 || proof.amount_out_raw <= 0 {
             return Err(ArbiterError::InvalidProof);
         }
 
         env.storage()
             .persistent()
-            .set(&proof_key, &proof.payload_hash);
+            .set(&proof_key, &payload_hash);
         extend_persistent_ttl(&env, &proof_key);
         extend_instance_ttl(&env);
 
         FillProofVerifiedEvent {
-            intent_id: proof.intent_id,
-            dest_chain: proof.dest_chain,
-            normalized_out_7d: proof.normalized_out_7d,
+            intent_id: proof.intent_id.clone(),
+            chain: proof.chain.clone(),
+            amount_out_raw: proof.amount_out_raw,
             nonce: proof.nonce,
         }
         .publish(&env);
-        Ok(true)
+        Ok(proof)
     }
 
     pub fn is_proof_consumed(env: Env, intent_id: BytesN<32>) -> bool {
@@ -350,6 +368,7 @@ impl MessagingAdapterContract {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arbiter_common::encode_fill_proof;
     use soroban_sdk::testutils::Address as _;
 
     #[contract]
@@ -369,71 +388,144 @@ mod tests {
         }
     }
 
+    const ROUTER: &str = "0x1111111111111111111111111111111111111111";
+
+    fn bytes32_address(env: &Env, byte: u8) -> BytesN<32> {
+        let mut arr = [0u8; 32];
+        arr[12..].copy_from_slice(&[byte; 20]);
+        BytesN::from_array(env, &arr)
+    }
+
+    fn canonical_proof(env: &Env, chain: &str) -> FillProof {
+        FillProof {
+            intent_id: BytesN::from_array(env, &[1u8; 32]),
+            chain: String::from_str(env, chain),
+            router: bytes32_address(env, 0x11),
+            token: bytes32_address(env, 0x22),
+            recipient: bytes32_address(env, 0x33),
+            filler: bytes32_address(env, 0x44),
+            amount_in_6d: 250_000_000,
+            amount_out_raw: 1_050_000,
+            filled_at_sec: 1_700_000_000,
+            nonce: 7,
+        }
+    }
+
+    fn setup<'a>(
+        env: &'a Env,
+        mode: AdapterMode,
+    ) -> (
+        MessagingAdapterContractClient<'a>,
+        Address,
+        Address,
+        Address,
+    ) {
+        env.mock_all_auths();
+        let admin = Address::generate(env);
+        let coordinator = Address::generate(env);
+        let operator = Address::generate(env);
+        let gw_id = env.register(MockAxelarGateway, ());
+        let adapter_id = env.register(MessagingAdapterContract, ());
+        let client = MessagingAdapterContractClient::new(env, &adapter_id);
+        client.init(&admin, &coordinator, &operator, &mode, &gw_id);
+        (client, admin, coordinator, operator)
+    }
+
     #[test]
     fn test_axelar_gateway_cpi_enforced() {
         let env = Env::default();
-        env.mock_all_auths();
-
-        let admin = Address::generate(&env);
-        let coordinator = Address::generate(&env);
-        let operator = Address::generate(&env);
-        let gw_id = env.register(MockAxelarGateway, ());
-        let adapter_id = env.register(MessagingAdapterContract, ());
-        let client = MessagingAdapterContractClient::new(&env, &adapter_id);
-
-        client.init(
-            &admin,
-            &coordinator,
-            &operator,
-            &AdapterMode::AxelarGmp,
-            &gw_id,
-        );
+        let (client, _admin, _coordinator, _operator) = setup(&env, AdapterMode::AxelarGmp);
         client.set_allowed_router(
             &String::from_str(&env, "base-sepolia"),
-            &String::from_str(&env, "0xrouter0001"),
+            &String::from_str(&env, ROUTER),
         );
 
-        let payload = Bytes::from_slice(&env, b"fill-proof-bytes");
+        let proof = canonical_proof(&env, "base-sepolia");
+        let payload = encode_fill_proof(&env, &proof).unwrap();
         let payload_hash: BytesN<32> = env.crypto().keccak256(&payload).into();
 
-        let proof = FillProof {
-            intent_id: BytesN::from_array(&env, &[1u8; 32]),
-            dest_chain: String::from_str(&env, "base-sepolia"),
-            src_router: String::from_str(&env, "0xrouter0001"),
-            token_out: String::from_str(&env, "0xbaapl"),
-            amount_in_6d: 250_000_000,
-            amount_out_raw: 1_000_000,
-            normalized_out_7d: 10_000_000,
-            dust_7d: 0,
-            solver: String::from_str(&env, "solver-alpha"),
-            fee_paid_7d: 0,
-            filled_at_sec: 100,
-            nonce: 1,
-            payload_hash: payload_hash.clone(),
-        };
+        // Malformed payload is rejected before gateway validation.
+        assert!(client
+            .try_execute(
+                &String::from_str(&env, "base-sepolia"),
+                &String::from_str(&env, "valid-msg-1"),
+                &String::from_str(&env, ROUTER),
+                &Bytes::from_slice(&env, b"bad"),
+            )
+            .is_err());
 
-        // Unapproved proof must fail in AxelarGmp mode
-        assert!(client.try_verify_and_consume_proof(&proof).is_err());
+        // Unapproved proof must fail in AxelarGmp mode.
+        assert!(client.try_verify_and_consume_proof(&payload).is_err());
 
-        // Rejected by Axelar Gateway
+        // Rejected by Axelar Gateway.
         assert!(client
             .try_execute(
                 &String::from_str(&env, "base-sepolia"),
                 &String::from_str(&env, "forged-msg"),
-                &String::from_str(&env, "0xrouter0001"),
+                &String::from_str(&env, ROUTER),
                 &payload,
             )
             .is_err());
 
-        // Approved by Axelar Gateway CPI -> succeeds and prevents replay
+        // Wrong source router is rejected.
+        assert!(client
+            .try_execute(
+                &String::from_str(&env, "base-sepolia"),
+                &String::from_str(&env, "valid-msg-1"),
+                &String::from_str(&env, "0x9999999999999999999999999999999999999999"),
+                &payload,
+            )
+            .is_err());
+
+        // Approved by Axelar Gateway CPI -> succeeds and prevents replay.
         client.execute(
             &String::from_str(&env, "base-sepolia"),
             &String::from_str(&env, "valid-msg-1"),
-            &String::from_str(&env, "0xrouter0001"),
+            &String::from_str(&env, ROUTER),
             &payload,
         );
         assert!(client.is_payload_approved(&payload_hash));
-        assert!(client.verify_and_consume_proof(&proof));
-        assert!(client.try_verify_and_consume_proof(&proof).is_err());
+        let decoded = client.verify_and_consume_proof(&payload);
+        assert_eq!(decoded, proof);
+        assert!(client.try_verify_and_consume_proof(&payload).is_err());
     }
+
+    #[test]
+    fn test_approval_source_chain_must_match_decoded_chain() {
+        let env = Env::default();
+        let (client, _admin, _coordinator, _operator) = setup(&env, AdapterMode::AxelarGmp);
+        client.set_allowed_router(
+            &String::from_str(&env, "base-sepolia"),
+            &String::from_str(&env, ROUTER),
+        );
+        client.set_allowed_router(
+            &String::from_str(&env, "ethereum-sepolia"),
+            &String::from_str(&env, ROUTER),
+        );
+
+        let proof = canonical_proof(&env, "base-sepolia");
+        let payload = encode_fill_proof(&env, &proof).unwrap();
+        let payload_hash: BytesN<32> = env.crypto().keccak256(&payload).into();
+
+        // Approval recorded for a different source chain than the decoded payload chain.
+        client.validate_axelar_approval(
+            &String::from_str(&env, "ethereum-sepolia"),
+            &String::from_str(&env, "valid-msg-1"),
+            &String::from_str(&env, ROUTER),
+            &payload_hash,
+        );
+        assert!(client.is_payload_approved(&payload_hash));
+        assert!(client.try_verify_and_consume_proof(&payload).is_err());
+
+        // `execute` also rejects a payload whose decoded chain differs from source_chain.
+        assert!(client
+            .try_execute(
+                &String::from_str(&env, "ethereum-sepolia"),
+                &String::from_str(&env, "valid-msg-1"),
+                &String::from_str(&env, ROUTER),
+                &payload,
+            )
+            .is_err());
+    }
+
 }

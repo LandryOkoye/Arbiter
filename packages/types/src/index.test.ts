@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  bytes32ToEvmAddress,
   canTransitionSaga,
   classifyStellarAddress,
+  evmAddressToBytes32,
   isValidEvmAddress,
   isValidStellarAddress,
 } from "./index.js";
@@ -24,6 +26,13 @@ describe("classifyStellarAddress", () => {
   it("validates EVM addresses", () => {
     expect(isValidEvmAddress("0x5A4fA5187BddD93097dE4F6062a2E96C82Ea2d61")).toBe(true);
     expect(isValidEvmAddress("0x1234")).toBe(false);
+  });
+
+  it("converts EVM addresses to canonical left-padded bytes32", () => {
+    const bytes32 = evmAddressToBytes32("0x5A4fA5187BddD93097dE4F6062a2E96C82Ea2d61");
+    expect(bytes32).toBe("0x0000000000000000000000005a4fa5187bddd93097de4f6062a2e96c82ea2d61");
+    expect(bytes32ToEvmAddress(bytes32)).toBe("0x5a4fa5187bddd93097de4f6062a2e96c82ea2d61");
+    expect(() => evmAddressToBytes32("0x1234")).toThrow(/Invalid EVM address/);
   });
 });
 

@@ -87,16 +87,14 @@ export interface SolverBid {
 
 export interface FillProof {
   intentId: string;
-  destChain: DestChainKey;
-  messagingRail: MessagingRail;
-  tokenOut: string;
+  chain: DestChainKey;
+  router: string;
+  token: string;
+  recipient: string;
+  filler: string;
   amountIn6d: IntString;
   amountOutRaw: IntString;
-  normalizedOut7d: IntString;
-  dust7d: IntString;
-  solver: string;
-  destTxHash: string;
-  timestampMs: number;
+  filledAtSec: number;
   nonce: string;
 }
 

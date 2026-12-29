@@ -13,6 +13,7 @@ import {
 import { ApiProperty, ApiPropertyOptional, ApiTags } from "@nestjs/swagger";
 import { IsInt, IsOptional, IsString, Min } from "class-validator";
 import { createHash, randomBytes } from "node:crypto";
+import { evmAddressToBytes32 } from "@arbiter/types";
 import { PrismaService } from "../prisma/prisma.module";
 import { SagaStreamGateway } from "../realtime/realtime.module";
 
@@ -175,6 +176,12 @@ export class IntentsService {
       amountIn7d: dto.amountIn7d,
       maxSlippageBps: dto.maxSlippageBps,
     });
+    let destRecipientBytes32: string;
+    try {
+      destRecipientBytes32 = evmAddressToBytes32(dto.destRecipient);
+    } catch {
+      throw new BadRequestException("destRecipient must be a valid EVM address");
+    }
     const now = Date.now();
     const intentId = "0x" + randomBytes(32).toString("hex");
     const auctionDurationMs = (dto.auctionDurationSec ?? 30) * 1000;
@@ -186,7 +193,7 @@ export class IntentsService {
           intentId,
           ownerAddress: dto.ownerAddress,
           destChain: dto.destChain,
-          destRecipient: dto.destRecipient,
+          destRecipient: destRecipientBytes32,
           assetId: dto.assetId,
           assetProvenance: "CANONICAL",
           venue: dto.venue ?? "mock-rwa",

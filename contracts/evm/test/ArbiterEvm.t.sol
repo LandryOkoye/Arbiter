@@ -9,6 +9,7 @@ import {AxelarGmpBridgeAdapter, IAxelarGateway, IAxelarGasService} from "../src/
 import {MockRwaSwapAdapter} from "../src/adapters/MockRwaSwapAdapter.sol";
 import {MockERC20} from "../src/mocks/MockERC20.sol";
 import {DecimalNorm} from "../src/libraries/DecimalNorm.sol";
+import {FillProofCodec} from "../src/libraries/FillProofCodec.sol";
 import {ParityGuard} from "../src/libraries/ParityGuard.sol";
 
 contract MockAxelarGateway is IAxelarGateway {
@@ -99,6 +100,80 @@ contract ArbiterEvmTest is Test {
         vm.deal(solver, 1 ether);
     }
 
+    function _word(bytes memory data, uint256 offset) internal pure returns (bytes32) {
+        bytes32 result;
+        assembly {
+            result := mload(add(add(data, 32), offset))
+        }
+        return result;
+    }
+
+    function _addrAt(bytes memory data, uint256 offset) internal pure returns (address) {
+        return address(uint160(uint256(_word(data, offset))));
+    }
+
+    function _u128At(bytes memory data, uint256 offset) internal pure returns (uint128) {
+        uint256 result;
+        assembly {
+            result := shr(128, mload(add(add(data, 32), offset)))
+        }
+        return uint128(result);
+    }
+
+    function _u64At(bytes memory data, uint256 offset) internal pure returns (uint64) {
+        uint256 result;
+        assembly {
+            result := shr(192, mload(add(add(data, 32), offset)))
+        }
+        return uint64(result);
+    }
+
+    function _assertCanonicalPayload(
+        bytes memory payload,
+        bytes32 intentId,
+        address router,
+        address tokenOut,
+        address recipient,
+        address filler,
+        uint128 amountIn6d,
+        uint128 amountOutRaw,
+        uint64 filledAtSec,
+        uint64 nonce
+    ) internal pure {
+        assertEq(payload.length, 244);
+        assertEq(_word(payload, 4), intentId);
+        assertEq(_word(payload, 36), bytes32("base-sepolia"));
+        assertEq(_addrAt(payload, 68), router);
+        assertEq(_addrAt(payload, 100), tokenOut);
+        assertEq(_addrAt(payload, 132), recipient);
+        assertEq(_addrAt(payload, 164), filler);
+        assertEq(_u128At(payload, 196), amountIn6d);
+        assertEq(_u128At(payload, 212), amountOutRaw);
+        assertEq(_u64At(payload, 228), filledAtSec);
+        assertEq(_u64At(payload, 236), nonce);
+    }
+
+    function test_FillProofCodecSharedVector() public pure {
+        IMessageBridge.FillProof memory proof = IMessageBridge.FillProof({
+            intentId: bytes32(0x0101010101010101010101010101010101010101010101010101010101010101),
+            chain: bytes32("base-sepolia"),
+            router: address(0x1111111111111111111111111111111111111111),
+            tokenOut: address(0x2222222222222222222222222222222222222222),
+            recipient: address(0x3333333333333333333333333333333333333333),
+            filler: address(0x4444444444444444444444444444444444444444),
+            amountIn6d: 250_000_000,
+            amountOutRaw: 1_050_000,
+            filledAtSec: 1_700_000_000,
+            nonce: 7
+        });
+        bytes memory encoded = FillProofCodec.encode(proof);
+        assertEq(encoded.length, 244);
+        assertEq(
+            encoded,
+            hex"415242310101010101010101010101010101010101010101010101010101010101010101626173652d7365706f6c6961000000000000000000000000000000000000000000000000000000000000000011111111111111111111111111111111111111110000000000000000000000002222222222222222222222222222222222222222000000000000000000000000333333333333333333333333333333333333333300000000000000000000000044444444444444444444444444444444444444440000000000000000000000000ee6b28000000000000000000000000000100590000000006553f1000000000000000007"
+        );
+    }
+
     function test_GearB_ExecuteSwapAndProve() public {
         bytes32 intentId = bytes32(uint256(1));
         vm.startPrank(executor);
@@ -113,8 +188,7 @@ contract ArbiterEvmTest is Test {
                 recipient: user,
                 venueAdapter: address(swapAdapter),
                 swapData: "",
-                deadlineSec: uint64(block.timestamp + 300),
-                feePaid7d: 500_000
+                deadlineSec: uint64(block.timestamp + 300)
             })
         );
         vm.stopPrank();
@@ -126,8 +200,19 @@ contract ArbiterEvmTest is Test {
         assertEq(gateway.calls(), 1);
         assertEq(gasService.totalPaid(), 0.001 ether);
         assertEq(keccak256(bytes(gateway.lastChain())), keccak256(bytes("stellar-2026-q1-2")));
-        IMessageBridge.FillProof memory decoded = abi.decode(gateway.lastPayload(), (IMessageBridge.FillProof));
-        assertEq(decoded.srcRouter, address(bridge));
+
+        _assertCanonicalPayload(
+            gateway.lastPayload(),
+            intentId,
+            address(destRouter),
+            address(baapl),
+            user,
+            executor,
+            200e6,
+            1e18,
+            uint64(block.timestamp),
+            1
+        );
 
         // Replay guard rejects duplicate intentId
         vm.startPrank(executor);
@@ -143,8 +228,7 @@ contract ArbiterEvmTest is Test {
                 recipient: user,
                 venueAdapter: address(swapAdapter),
                 swapData: "",
-                deadlineSec: uint64(block.timestamp + 300),
-                feePaid7d: 0
+                deadlineSec: uint64(block.timestamp + 300)
             })
         );
         vm.stopPrank();
@@ -162,8 +246,7 @@ contract ArbiterEvmTest is Test {
                 amountIn6d: 200e6,
                 amountOutRaw: 1.05e18,
                 minOutRaw: 1e18,
-                deadlineSec: uint64(block.timestamp + 300),
-                feePaid7d: 0
+                deadlineSec: uint64(block.timestamp + 300)
             })
         );
         vm.stopPrank();
@@ -172,8 +255,92 @@ contract ArbiterEvmTest is Test {
         assertEq(dust, 0);
         assertEq(baapl.balanceOf(user), 1.05e18);
         assertEq(gateway.calls(), 1);
-        IMessageBridge.FillProof memory decodedSolver = abi.decode(gateway.lastPayload(), (IMessageBridge.FillProof));
-        assertEq(decodedSolver.srcRouter, address(bridge));
+        _assertCanonicalPayload(
+            gateway.lastPayload(),
+            intentId,
+            address(solverRouter),
+            address(baapl),
+            user,
+            solver,
+            200e6,
+            1.05e18,
+            uint64(block.timestamp),
+            1
+        );
+    }
+
+    function test_BridgeRejectsRouterMismatch() public {
+        IMessageBridge.FillProof memory proof = IMessageBridge.FillProof({
+            intentId: bytes32(uint256(3)),
+            chain: bytes32("base-sepolia"),
+            router: address(solverRouter),
+            tokenOut: address(baapl),
+            recipient: user,
+            filler: executor,
+            amountIn6d: 1,
+            amountOutRaw: 1,
+            filledAtSec: uint64(block.timestamp),
+            nonce: 1
+        });
+        vm.prank(address(destRouter));
+        vm.expectRevert(AxelarGmpBridgeAdapter.RouterMismatch.selector);
+        bridge.sendFillProof(proof);
+    }
+
+    function test_RoutersRejectAmountsOverUint128() public {
+        uint256 tooLarge = uint256(type(uint128).max) + 1;
+
+        vm.prank(executor);
+        vm.expectRevert(ArbiterDestRouter.AmountTooLarge.selector);
+        destRouter.executeSwapAndProve(
+            ArbiterDestRouter.SwapAndProveParams({
+                intentId: bytes32(uint256(4)),
+                tokenIn: address(usdc),
+                amountIn6d: tooLarge,
+                tokenOut: address(baapl),
+                minOutRaw: 1,
+                recipient: user,
+                venueAdapter: address(swapAdapter),
+                swapData: "",
+                deadlineSec: uint64(block.timestamp + 300)
+            })
+        );
+
+        vm.prank(solver);
+        vm.expectRevert(SolverSettlementRouter.AmountTooLarge.selector);
+        solverRouter.fillIntent(
+            SolverSettlementRouter.SolverFillParams({
+                intentId: bytes32(uint256(5)),
+                recipient: user,
+                tokenOut: address(baapl),
+                amountIn6d: 200e6,
+                amountOutRaw: tooLarge,
+                minOutRaw: 1,
+                deadlineSec: uint64(block.timestamp + 300)
+            })
+        );
+
+        // Destination router also rejects an oversized swap output.
+        uint256 hugeRate = (tooLarge * 1e18) / 1e6;
+        swapAdapter.setRate(address(usdc), address(baapl), hugeRate);
+        baapl.mint(address(swapAdapter), tooLarge);
+        vm.startPrank(executor);
+        usdc.approve(address(destRouter), type(uint256).max);
+        vm.expectRevert(ArbiterDestRouter.AmountTooLarge.selector);
+        destRouter.executeSwapAndProve(
+            ArbiterDestRouter.SwapAndProveParams({
+                intentId: bytes32(uint256(6)),
+                tokenIn: address(usdc),
+                amountIn6d: 1e6,
+                tokenOut: address(baapl),
+                minOutRaw: 1,
+                recipient: user,
+                venueAdapter: address(swapAdapter),
+                swapData: "",
+                deadlineSec: uint64(block.timestamp + 300)
+            })
+        );
+        vm.stopPrank();
     }
 
     function test_ParityPauseAndRateLimit() public {
@@ -183,7 +350,7 @@ contract ArbiterEvmTest is Test {
         vm.expectRevert(ParityGuard.RateLimitExceeded.selector);
         destRouter.executeSwapAndProve(
             ArbiterDestRouter.SwapAndProveParams({
-                intentId: bytes32(uint256(3)),
+                intentId: bytes32(uint256(7)),
                 tokenIn: address(usdc),
                 amountIn6d: 600e6,
                 tokenOut: address(baapl),
@@ -191,8 +358,7 @@ contract ArbiterEvmTest is Test {
                 recipient: user,
                 venueAdapter: address(swapAdapter),
                 swapData: "",
-                deadlineSec: uint64(block.timestamp + 300),
-                feePaid7d: 0
+                deadlineSec: uint64(block.timestamp + 300)
             })
         );
         vm.stopPrank();
@@ -210,7 +376,7 @@ contract ArbiterEvmTest is Test {
         vm.expectRevert(ParityGuard.Paused.selector);
         destRouter.executeSwapAndProve(
             ArbiterDestRouter.SwapAndProveParams({
-                intentId: bytes32(uint256(4)),
+                intentId: bytes32(uint256(8)),
                 tokenIn: address(usdc),
                 amountIn6d: 100e6,
                 tokenOut: address(baapl),
@@ -218,8 +384,7 @@ contract ArbiterEvmTest is Test {
                 recipient: user,
                 venueAdapter: address(swapAdapter),
                 swapData: "",
-                deadlineSec: uint64(block.timestamp + 300),
-                feePaid7d: 0
+                deadlineSec: uint64(block.timestamp + 300)
             })
         );
         vm.stopPrank();
@@ -234,8 +399,7 @@ contract ArbiterEvmTest is Test {
 
     function testFuzz_Decimal7To6RoundTrip(uint64 amount7d) public pure {
         (uint256 a6, uint256 dust) = DecimalNorm.normalize7To6(uint256(amount7d));
-        (uint256 back7,) = DecimalNorm.normalize6To7(a6);
-        assertEq(back7 + dust, uint256(amount7d));
+        assertEq(a6 * 10 + dust, uint256(amount7d));
         assertLt(dust, 10);
     }
 }

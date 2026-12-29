@@ -117,7 +117,7 @@ Destination Swap: Swap into the target tokenized asset on the native chain and r
 4. Mandatory State Machine (Async Saga)
 Because cross-chain execution is asynchronous (30 seconds to several minutes), no component may assume single-block atomicity.
 INTENT_CREATED → AUCTION_OPEN → LEG_DISPATCHED → SETTLED
-Failure / Timeout Branch: LEG_DISPATCHED → TIMED_OUT → REFUNDED (time-bounded escrow auto-refunds if no fill proof arrives before deadline).
+Failure / Timeout Branch: INTENT_CREATED/AUCTION_OPEN -> TIMED_OUT -> REFUNDED after deadline; LEG_DISPATCHED -> TIMED_OUT -> REFUNDED after deadline. M1 keeps escrowed USDC in Soroban until settlement (the direct executor fronts Base liquidity and is repaid on settlement), uses a long refund grace period, skips destination swaps close to the deadline, caps in-flight amount, and documents residual late-proof risk until PR 4 completes.
 Reconciliation: Off-chain indexer polls both chains and messaging/attestation APIs (e.g., Circle Iris attestation, LayerZero Scan, relayer status) so UI portfolio state never silently drifts.
 5. Non-Negotiable Technical Guardrails (Protocol 30)
 Protocol 30 SDK & W Addresses: Upgrade all SDKs and XDR decoders to Protocol 30 (mainnet live November 23, 2026) due to CAP-88 ledger header changes, and support muxed contract W strkey addresses (CAP-84) anywhere addresses are parsed, validated, stored, or displayed.

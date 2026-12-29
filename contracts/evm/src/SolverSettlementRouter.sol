@@ -3,13 +3,14 @@ pragma solidity ^0.8.30;
 
 import {IMessageBridge} from "./interfaces/IMessageBridge.sol";
 import {DecimalNorm} from "./libraries/DecimalNorm.sol";
+import {FillProofCodec} from "./libraries/FillProofCodec.sol";
 import {ParityGuard} from "./libraries/ParityGuard.sol";
 import {SafeERC20Lite} from "./libraries/SafeERC20Lite.sol";
 
 /// @title SolverSettlementRouter
 /// @notice Gear A fast-path router enabling competing solvers/market makers to fill
 ///         tokenized asset orders directly out of their own destination inventory and
-///         return a canonical FillProof to Soroban to unlock escrowed USDC.
+///         return a canonical 244-byte FillProof to Soroban to unlock escrowed USDC.
 contract SolverSettlementRouter is ParityGuard {
     using SafeERC20Lite for address;
 
@@ -26,6 +27,8 @@ contract SolverSettlementRouter is ParityGuard {
     error DeadlineExpired();
     error SlippageExceeded(uint256 amountOut, uint256 minOut);
     error TokenDecimalsNotSet(address token);
+    error AmountTooLarge();
+    error InvalidChainName();
 
     event SolverUpdated(address indexed solver, bool allowed);
     event TokenDecimalsUpdated(address indexed token, uint8 decimals);
@@ -47,6 +50,8 @@ contract SolverSettlementRouter is ParityGuard {
         ParityConfig memory initialParity
     ) ParityGuard(initialOwner, initialParity) {
         if (messageBridge_ == address(0)) revert ZeroAddress();
+        uint256 chainLen = bytes(chainName_).length;
+        if (chainLen == 0 || chainLen > 32) revert InvalidChainName();
         chainName = chainName_;
         messageBridge = IMessageBridge(messageBridge_);
     }
@@ -69,7 +74,6 @@ contract SolverSettlementRouter is ParityGuard {
         uint256 amountOutRaw;
         uint256 minOutRaw;
         uint64 deadlineSec;
-        uint256 feePaid7d;
     }
 
     function fillIntent(SolverFillParams calldata p)
@@ -82,6 +86,8 @@ contract SolverSettlementRouter is ParityGuard {
         if (processedIntents[p.intentId]) revert IntentAlreadyProcessed(p.intentId);
         if (block.timestamp > p.deadlineSec) revert DeadlineExpired();
         if (p.recipient == address(0)) revert ZeroAddress();
+        if (p.amountIn6d > type(uint128).max) revert AmountTooLarge();
+        if (p.amountOutRaw > type(uint128).max) revert AmountTooLarge();
         if (p.amountOutRaw < p.minOutRaw) revert SlippageExceeded(p.amountOutRaw, p.minOutRaw);
 
         uint8 outDec = tokenDecimals[p.tokenOut];
@@ -96,28 +102,21 @@ contract SolverSettlementRouter is ParityGuard {
         (normalizedOut7d, dustRaw) = DecimalNorm.normalize(p.amountOutRaw, outDec, 7);
 
         uint64 nonce = ++proofNonce;
-        bytes32 payloadHash = keccak256(
-            abi.encode(p.intentId, chainName, address(this), p.tokenOut, p.amountIn6d, p.amountOutRaw, normalizedOut7d, nonce)
-        );
+        IMessageBridge.FillProof memory proof = IMessageBridge.FillProof({
+            intentId: p.intentId,
+            chain: bytes32(bytes(chainName)),
+            router: address(this),
+            tokenOut: p.tokenOut,
+            recipient: p.recipient,
+            filler: msg.sender,
+            amountIn6d: uint128(p.amountIn6d),
+            amountOutRaw: uint128(p.amountOutRaw),
+            filledAtSec: uint64(block.timestamp),
+            nonce: nonce
+        });
+        bytes32 payloadHash = FillProofCodec.payloadHash(proof);
 
-        messageBridge.sendFillProof{value: msg.value}(
-            IMessageBridge.FillProof({
-                intentId: p.intentId,
-                destChain: chainName,
-                // Match the canonical bridge sender allowlisted on Soroban `messaging-adapter`.
-                srcRouter: address(messageBridge),
-                tokenOut: p.tokenOut,
-                amountIn6d: p.amountIn6d,
-                amountOutRaw: p.amountOutRaw,
-                normalizedOut7d: normalizedOut7d,
-                dustRaw: dustRaw,
-                solver: msg.sender,
-                feePaid7d: p.feePaid7d,
-                filledAtSec: uint64(block.timestamp),
-                nonce: nonce,
-                payloadHash: payloadHash
-            })
-        );
+        messageBridge.sendFillProof{value: msg.value}(proof);
 
         emit SolverFillExecuted(
             p.intentId, msg.sender, p.recipient, p.tokenOut, p.amountOutRaw, normalizedOut7d, dustRaw, payloadHash

@@ -1,4 +1,4 @@
-use soroban_sdk::{contracttype, Address, Bytes, BytesN, String};
+use soroban_sdk::{contracttype, Address, Bytes, String};
 
 #[contracttype]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -93,25 +93,6 @@ pub struct PolicyCheckResult {
     pub allowed: bool,
     pub requires_hitl: bool,
     pub error_code: u32,
-}
-
-/// Canonical FillProof returned from destination chain routers (Gear A & Gear B).
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FillProof {
-    pub intent_id: BytesN<32>,
-    pub dest_chain: String,
-    pub src_router: String,
-    pub token_out: String,
-    pub amount_in_6d: i128,
-    pub amount_out_raw: i128,
-    pub normalized_out_7d: i128,
-    pub dust_7d: i128,
-    pub solver: String,
-    pub fee_paid_7d: i128,
-    pub filled_at_sec: u64,
-    pub nonce: u64,
-    pub payload_hash: BytesN<32>,
 }
 
 /// Key identifying a balance bucket inside `treasury-vault` (supports CAP-84 muxed IDs).

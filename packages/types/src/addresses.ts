@@ -32,3 +32,19 @@ export function isValidStellarAddress(addr: string): addr is StellarAddress {
 export function isValidEvmAddress(addr: string): addr is EvmAddress {
   return /^0x[a-fA-F0-9]{40}$/.test(addr);
 }
+
+/**
+ * Canonical left-zero-padded bytes32 representation of an EVM address,
+ * matching Soroban intent/receipt fields and EVM FillProof fields.
+ */
+export function evmAddressToBytes32(addr: string): `0x${string}` {
+  if (!isValidEvmAddress(addr)) {
+    throw new Error(`Invalid EVM address: ${addr}`);
+  }
+  return `0x${addr.slice(2).toLowerCase().padStart(64, "0")}`;
+}
+
+export function bytes32ToEvmAddress(value: string): EvmAddress | null {
+  if (!/^0x0{24}[0-9a-fA-F]{40}$/.test(value)) return null;
+  return `0x${value.slice(26)}` as EvmAddress;
+}

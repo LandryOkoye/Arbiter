@@ -2,6 +2,7 @@
 pragma solidity ^0.8.30;
 
 import {IMessageBridge} from "../interfaces/IMessageBridge.sol";
+import {FillProofCodec} from "../libraries/FillProofCodec.sol";
 
 interface IAxelarGateway {
     function callContract(string calldata destinationChain, string calldata destinationContractAddress, bytes calldata payload)
@@ -19,8 +20,8 @@ interface IAxelarGasService {
 }
 
 /// @title AxelarGmpBridgeAdapter
-/// @notice M1 cross-chain messaging adapter sending canonical FillProofs from Base Sepolia
-///         to Soroban `messaging-adapter` via Axelar GMP (free testnet faucets).
+/// @notice M1 cross-chain messaging adapter sending canonical 244-byte FillProof payloads
+///         from Base Sepolia to Soroban `messaging-adapter` via Axelar GMP.
 contract AxelarGmpBridgeAdapter is IMessageBridge {
     address public owner;
     IAxelarGateway public immutable gateway;
@@ -31,12 +32,17 @@ contract AxelarGmpBridgeAdapter is IMessageBridge {
 
     error Unauthorized();
     error RouterNotAllowed();
+    error RouterMismatch();
     error ZeroAddress();
 
     event AllowedRouterUpdated(address indexed router, bool allowed);
     event SorobanTargetUpdated(string chainName, string receiverContract);
     event FillProofDispatched(
-        bytes32 indexed intentId, bytes32 indexed messageId, string destinationChain, uint256 normalizedOut7d
+        bytes32 indexed intentId,
+        bytes32 indexed messageId,
+        string destinationChain,
+        uint256 amountOutRaw,
+        bytes32 payloadHash
     );
 
     constructor(
@@ -71,9 +77,11 @@ contract AxelarGmpBridgeAdapter is IMessageBridge {
 
     function sendFillProof(FillProof calldata proof) external payable override returns (bytes32 messageId) {
         if (!allowedRouters[msg.sender]) revert RouterNotAllowed();
+        if (proof.router != msg.sender) revert RouterMismatch();
 
-        bytes memory payload = abi.encode(proof);
-        messageId = keccak256(abi.encode(block.chainid, proof.intentId, proof.nonce, proof.payloadHash));
+        bytes memory payload = FillProofCodec.encode(proof);
+        bytes32 payloadHash = keccak256(payload);
+        messageId = keccak256(abi.encode(block.chainid, proof.intentId, proof.nonce, payloadHash));
 
         if (msg.value > 0) {
             gasService.payNativeGasForContractCall{value: msg.value}(
@@ -82,6 +90,8 @@ contract AxelarGmpBridgeAdapter is IMessageBridge {
         }
         gateway.callContract(sorobanChainName, sorobanReceiverContract, payload);
 
-        emit FillProofDispatched(proof.intentId, messageId, sorobanChainName, proof.normalizedOut7d);
+        emit FillProofDispatched(
+            proof.intentId, messageId, sorobanChainName, uint256(proof.amountOutRaw), payloadHash
+        );
     }
 }

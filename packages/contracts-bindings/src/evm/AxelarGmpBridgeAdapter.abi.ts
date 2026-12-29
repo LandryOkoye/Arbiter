@@ -104,12 +104,12 @@ export const AxelarGmpBridgeAdapterAbi = [
             "internalType": "bytes32"
           },
           {
-            "name": "destChain",
-            "type": "string",
-            "internalType": "string"
+            "name": "chain",
+            "type": "bytes32",
+            "internalType": "bytes32"
           },
           {
-            "name": "srcRouter",
+            "name": "router",
             "type": "address",
             "internalType": "address"
           },
@@ -119,34 +119,24 @@ export const AxelarGmpBridgeAdapterAbi = [
             "internalType": "address"
           },
           {
-            "name": "amountIn6d",
-            "type": "uint256",
-            "internalType": "uint256"
-          },
-          {
-            "name": "amountOutRaw",
-            "type": "uint256",
-            "internalType": "uint256"
-          },
-          {
-            "name": "normalizedOut7d",
-            "type": "uint256",
-            "internalType": "uint256"
-          },
-          {
-            "name": "dustRaw",
-            "type": "uint256",
-            "internalType": "uint256"
-          },
-          {
-            "name": "solver",
+            "name": "recipient",
             "type": "address",
             "internalType": "address"
           },
           {
-            "name": "feePaid7d",
-            "type": "uint256",
-            "internalType": "uint256"
+            "name": "filler",
+            "type": "address",
+            "internalType": "address"
+          },
+          {
+            "name": "amountIn6d",
+            "type": "uint128",
+            "internalType": "uint128"
+          },
+          {
+            "name": "amountOutRaw",
+            "type": "uint128",
+            "internalType": "uint128"
           },
           {
             "name": "filledAtSec",
@@ -157,11 +147,6 @@ export const AxelarGmpBridgeAdapterAbi = [
             "name": "nonce",
             "type": "uint64",
             "internalType": "uint64"
-          },
-          {
-            "name": "payloadHash",
-            "type": "bytes32",
-            "internalType": "bytes32"
           }
         ]
       }
@@ -279,10 +264,16 @@ export const AxelarGmpBridgeAdapterAbi = [
         "internalType": "string"
       },
       {
-        "name": "normalizedOut7d",
+        "name": "amountOutRaw",
         "type": "uint256",
         "indexed": false,
         "internalType": "uint256"
+      },
+      {
+        "name": "payloadHash",
+        "type": "bytes32",
+        "indexed": false,
+        "internalType": "bytes32"
       }
     ],
     "anonymous": false
@@ -305,6 +296,21 @@ export const AxelarGmpBridgeAdapterAbi = [
       }
     ],
     "anonymous": false
+  },
+  {
+    "type": "error",
+    "name": "InvalidAddress",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "InvalidChain",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "RouterMismatch",
+    "inputs": []
   },
   {
     "type": "error",

@@ -51,7 +51,7 @@
                   "string": "base-sepolia"
                 },
                 {
-                  "string": "0xrouter0001"
+                  "string": "0x1111111111111111111111111111111111111111"
                 }
               ]
             }
@@ -60,6 +60,8 @@
         }
       ]
     ],
+    [],
+    [],
     [],
     [],
     [],
@@ -74,112 +76,7 @@
               "function_name": "verify_and_consume_proof",
               "args": [
                 {
-                  "map": [
-                    {
-                      "key": {
-                        "symbol": "amount_in_6d"
-                      },
-                      "val": {
-                        "i128": "250000000"
-                      }
-                    },
-                    {
-                      "key": {
-                        "symbol": "amount_out_raw"
-                      },
-                      "val": {
-                        "i128": "1000000"
-                      }
-                    },
-                    {
-                      "key": {
-                        "symbol": "dest_chain"
-                      },
-                      "val": {
-                        "string": "base-sepolia"
-                      }
-                    },
-                    {
-                      "key": {
-                        "symbol": "dust_7d"
-                      },
-                      "val": {
-                        "i128": "0"
-                      }
-                    },
-                    {
-                      "key": {
-                        "symbol": "fee_paid_7d"
-                      },
-                      "val": {
-                        "i128": "0"
-                      }
-                    },
-                    {
-                      "key": {
-                        "symbol": "filled_at_sec"
-                      },
-                      "val": {
-                        "u64": "100"
-                      }
-                    },
-                    {
-                      "key": {
-                        "symbol": "intent_id"
-                      },
-                      "val": {
-                        "bytes": "0101010101010101010101010101010101010101010101010101010101010101"
-                      }
-                    },
-                    {
-                      "key": {
-                        "symbol": "nonce"
-                      },
-                      "val": {
-                        "u64": "1"
-                      }
-                    },
-                    {
-                      "key": {
-                        "symbol": "normalized_out_7d"
-                      },
-                      "val": {
-                        "i128": "10000000"
-                      }
-                    },
-                    {
-                      "key": {
-                        "symbol": "payload_hash"
-                      },
-                      "val": {
-                        "bytes": "aa36d8397d03b8cdd62f71d695bbd17df1eddcdcc66b3c7b8270b431156f9c21"
-                      }
-                    },
-                    {
-                      "key": {
-                        "symbol": "solver"
-                      },
-                      "val": {
-                        "string": "solver-alpha"
-                      }
-                    },
-                    {
-                      "key": {
-                        "symbol": "src_router"
-                      },
-                      "val": {
-                        "string": "0xrouter0001"
-                      }
-                    },
-                    {
-                      "key": {
-                        "symbol": "token_out"
-                      },
-                      "val": {
-                        "string": "0xbaapl"
-                      }
-                    }
-                  ]
+                  "bytes": "415242310101010101010101010101010101010101010101010101010101010101010101626173652d7365706f6c6961000000000000000000000000000000000000000000000000000000000000000011111111111111111111111111111111111111110000000000000000000000002222222222222222222222222222222222222222000000000000000000000000333333333333333333333333333333333333333300000000000000000000000044444444444444444444444444444444444444440000000000000000000000000ee6b28000000000000000000000000000100590000000006553f1000000000000000007"
                 }
               ]
             }
@@ -302,7 +199,7 @@
               },
               "durability": "persistent",
               "val": {
-                "string": "0xrouter0001"
+                "string": "0x1111111111111111111111111111111111111111"
               }
             }
           },
@@ -323,13 +220,30 @@
                     "symbol": "AxelarApproved"
                   },
                   {
-                    "bytes": "aa36d8397d03b8cdd62f71d695bbd17df1eddcdcc66b3c7b8270b431156f9c21"
+                    "bytes": "118602b718ef38971a476b35de49a7ed6a936ca3e5c391cbfa085d783fbdb86e"
                   }
                 ]
               },
               "durability": "persistent",
               "val": {
-                "string": "valid-msg-1"
+                "map": [
+                  {
+                    "key": {
+                      "symbol": "message_id"
+                    },
+                    "val": {
+                      "string": "valid-msg-1"
+                    }
+                  },
+                  {
+                    "key": {
+                      "symbol": "source_chain"
+                    },
+                    "val": {
+                      "string": "base-sepolia"
+                    }
+                  }
+                ]
               }
             }
           },
@@ -356,7 +270,7 @@
               },
               "durability": "persistent",
               "val": {
-                "bytes": "aa36d8397d03b8cdd62f71d695bbd17df1eddcdcc66b3c7b8270b431156f9c21"
+                "bytes": "118602b718ef38971a476b35de49a7ed6a936ca3e5c391cbfa085d783fbdb86e"
               }
             }
           },
