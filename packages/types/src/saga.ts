@@ -13,8 +13,8 @@ export type SagaState = (typeof SAGA_STATES)[number];
  * Valid transitions for the mandatory Async Saga state machine.
  */
 export const SAGA_TRANSITIONS: Readonly<Record<SagaState, readonly SagaState[]>> = {
-  INTENT_CREATED: ["AUCTION_OPEN"],
-  AUCTION_OPEN: ["LEG_DISPATCHED"],
+  INTENT_CREATED: ["AUCTION_OPEN", "TIMED_OUT", "REFUNDED"],
+  AUCTION_OPEN: ["LEG_DISPATCHED", "TIMED_OUT", "REFUNDED"],
   LEG_DISPATCHED: ["SETTLED", "TIMED_OUT"],
   TIMED_OUT: ["REFUNDED"],
   SETTLED: [],
