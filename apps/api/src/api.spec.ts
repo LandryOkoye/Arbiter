@@ -78,6 +78,10 @@ describe("IntentsService", () => {
 
   it("enforces valid Saga transitions", () => {
     expect(svc.canTransition("INTENT_CREATED", "AUCTION_OPEN")).toBe(true);
+    expect(svc.canTransition("INTENT_CREATED", "TIMED_OUT")).toBe(true);
+    expect(svc.canTransition("INTENT_CREATED", "REFUNDED")).toBe(true);
+    expect(svc.canTransition("AUCTION_OPEN", "TIMED_OUT")).toBe(true);
+    expect(svc.canTransition("AUCTION_OPEN", "REFUNDED")).toBe(true);
     expect(svc.canTransition("LEG_DISPATCHED", "TIMED_OUT")).toBe(true);
     expect(svc.canTransition("TIMED_OUT", "REFUNDED")).toBe(true);
     expect(svc.canTransition("INTENT_CREATED", "SETTLED")).toBe(false);
