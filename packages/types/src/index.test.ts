@@ -30,7 +30,11 @@ describe("classifyStellarAddress", () => {
 describe("canTransitionSaga", () => {
   it("enforces mandatory Async Saga transitions", () => {
     expect(canTransitionSaga("INTENT_CREATED", "AUCTION_OPEN")).toBe(true);
+    expect(canTransitionSaga("INTENT_CREATED", "TIMED_OUT")).toBe(true);
+    expect(canTransitionSaga("INTENT_CREATED", "REFUNDED")).toBe(true);
     expect(canTransitionSaga("AUCTION_OPEN", "LEG_DISPATCHED")).toBe(true);
+    expect(canTransitionSaga("AUCTION_OPEN", "TIMED_OUT")).toBe(true);
+    expect(canTransitionSaga("AUCTION_OPEN", "REFUNDED")).toBe(true);
     expect(canTransitionSaga("LEG_DISPATCHED", "SETTLED")).toBe(true);
     expect(canTransitionSaga("LEG_DISPATCHED", "TIMED_OUT")).toBe(true);
     expect(canTransitionSaga("TIMED_OUT", "REFUNDED")).toBe(true);

@@ -227,7 +227,8 @@ pub struct IntentRefundedSagaEvent {
 }
 
 /// Arbiter Async Saga Coordinator (`INTENT_CREATED -> AUCTION_OPEN -> LEG_DISPATCHED -> SETTLED`
-/// with permissionless timeout branch `LEG_DISPATCHED -> TIMED_OUT -> REFUNDED`).
+/// with permissionless timeout/refund branches from pre-dispatch states and
+/// `LEG_DISPATCHED -> TIMED_OUT -> REFUNDED`).
 #[contract]
 pub struct IntentEscrowContract;
 
@@ -461,6 +462,9 @@ impl IntentEscrowContract {
         if env.ledger().timestamp() > st.auction_deadline_sec {
             return Err(ArbiterError::AuctionClosed);
         }
+        if env.ledger().timestamp() > st.deadline_sec {
+            return Err(ArbiterError::IntentExpired);
+        }
         if promised_out_raw < st.min_out_raw {
             return Err(ArbiterError::BenchmarkNotBeaten);
         }
@@ -508,6 +512,9 @@ impl IntentEscrowContract {
         transition(st.state, SagaState::LegDispatched)?;
         if env.ledger().timestamp() < st.auction_deadline_sec {
             return Err(ArbiterError::AuctionStillOpen);
+        }
+        if env.ledger().timestamp() > st.deadline_sec {
+            return Err(ArbiterError::IntentExpired);
         }
 
         let d = deps(&env)?;
@@ -590,7 +597,8 @@ impl IntentEscrowContract {
         Ok(())
     }
 
-    /// Timeout branch (permissionless after `deadline_sec`): `LEG_DISPATCHED -> TIMED_OUT`.
+    /// Timeout branch (permissionless after `deadline_sec`):
+    /// `INTENT_CREATED | AUCTION_OPEN | LEG_DISPATCHED -> TIMED_OUT`.
     pub fn timeout_intent(env: Env, intent_id: BytesN<32>) -> Result<(), ArbiterError> {
         let key = EscrowDataKey::Intent(intent_id.clone());
         let mut st: IntentState = env
@@ -614,7 +622,8 @@ impl IntentEscrowContract {
         Ok(())
     }
 
-    /// Refund branch (permissionless once `TIMED_OUT`): `TIMED_OUT -> REFUNDED`.
+    /// Refund branch (permissionless once `TIMED_OUT`, or directly after `deadline_sec`
+    /// from pre-dispatch states `INTENT_CREATED | AUCTION_OPEN`).
     pub fn refund_intent(env: Env, intent_id: BytesN<32>) -> Result<i128, ArbiterError> {
         let key = EscrowDataKey::Intent(intent_id.clone());
         let mut st: IntentState = env
@@ -622,6 +631,11 @@ impl IntentEscrowContract {
             .persistent()
             .get(&key)
             .ok_or(ArbiterError::IntentNotFound)?;
+        if matches!(st.state, SagaState::IntentCreated | SagaState::AuctionOpen)
+            && env.ledger().timestamp() <= st.deadline_sec
+        {
+            return Err(ArbiterError::IntentNotTimedOut);
+        }
         transition(st.state, SagaState::Refunded)?;
 
         let d = deps(&env)?;
@@ -887,6 +901,118 @@ mod tests {
             2_000_000_000
         );
         assert_eq!(f.ledger.get_record(&id).unwrap().state, SagaState::Refunded);
+    }
+
+    fn assert_pre_dispatch_refund(open_auction_first: bool) {
+        let f = setup();
+        let mut policy_cfg = f.policy.get_policy(&f.owner).unwrap();
+        policy_cfg.max_exposure_per_asset_7d = 6_000_000_000;
+        f.policy.set_policy(&f.owner, &policy_cfg);
+
+        let params = make_params(&f.env, &f.owner, if open_auction_first { 11 } else { 10 }, 3_900_000_000);
+        let id = params.intent_id.clone();
+        f.escrow.create_intent(&params);
+        if open_auction_first {
+            f.escrow.open_auction(&id);
+        }
+
+        let summary = IntentSummary {
+            asset_id: String::from_str(&f.env, "bAAPL"),
+            dest_chain: String::from_str(&f.env, "base-sepolia"),
+            venue: String::from_str(&f.env, "uniswap-v3"),
+            issuer: String::from_str(&f.env, "backed"),
+            amount_in_7d: 3_900_000_000,
+            max_slippage_bps: 50,
+            compliance_approved: false,
+        };
+        let nav = NavSnapshot {
+            asset_id: String::from_str(&f.env, "bAAPL"),
+            reference_price_7d: 200_000_000,
+            spot_price_7d: 200_200_000,
+            peg_drift_bps: 10,
+            observed_at_sec: f.env.ledger().timestamp(),
+        };
+        let committed = f.policy.validate_intent(&f.owner, &f.owner, &summary, &nav);
+        assert!(!committed.allowed);
+        assert_eq!(committed.error_code, ArbiterError::ExposureCapExceeded as u32);
+
+        assert!(f.escrow.try_refund_intent(&id).is_err());
+
+        f.env.ledger().set_timestamp(10_301);
+        let refunded = f.escrow.refund_intent(&id);
+        assert_eq!(refunded, 3_900_000_000);
+        assert_eq!(f.escrow.get_intent(&id).unwrap().state, SagaState::Refunded);
+        assert_eq!(f.ledger.get_record(&id).unwrap().state, SagaState::Refunded);
+        assert_eq!(f.vault.balance(&MuxedAddress::from(f.owner.clone())), 3_900_000_000);
+
+        let released_nav = NavSnapshot {
+            observed_at_sec: f.env.ledger().timestamp(),
+            ..nav
+        };
+        let released = f.policy.validate_intent(&f.owner, &f.owner, &summary, &released_nav);
+        assert!(released.allowed);
+    }
+
+    #[test]
+    fn test_pre_dispatch_refund_from_intent_created_releases_commitment_and_ledger() {
+        assert_pre_dispatch_refund(false);
+    }
+
+    #[test]
+    fn test_pre_dispatch_refund_from_auction_open_releases_commitment_and_ledger() {
+        assert_pre_dispatch_refund(true);
+    }
+
+    #[test]
+    fn test_pre_dispatch_timeout_then_refund_from_intent_created() {
+        let f = setup();
+        let params = make_params(&f.env, &f.owner, 12, 1_000_000_000);
+        let id = params.intent_id.clone();
+        f.escrow.create_intent(&params);
+
+        f.env.ledger().set_timestamp(10_301);
+        f.escrow.timeout_intent(&id);
+        assert_eq!(f.escrow.get_intent(&id).unwrap().state, SagaState::TimedOut);
+        let refunded = f.escrow.refund_intent(&id);
+        assert_eq!(refunded, 1_000_000_000);
+        assert_eq!(f.escrow.get_intent(&id).unwrap().state, SagaState::Refunded);
+    }
+
+    #[test]
+    fn test_select_solver_rejected_after_intent_deadline() {
+        let f = setup();
+        let mut params = make_params(&f.env, &f.owner, 13, 1_000_000_000);
+        params.ttl_sec = 100;
+        params.auction_duration_sec = 300;
+        let id = params.intent_id.clone();
+        f.escrow.create_intent(&params);
+        f.escrow.open_auction(&id);
+
+        f.env.ledger().set_timestamp(10_150);
+        let res = f.escrow.try_select_solver_and_dispatch(
+            &id,
+            &f.solver,
+            &String::from_str(&f.env, "solver-alpha"),
+            &1_050_000,
+        );
+        assert!(res.is_err());
+        assert_eq!(f.escrow.get_intent(&id).unwrap().state, SagaState::AuctionOpen);
+    }
+
+    #[test]
+    fn test_dispatch_direct_route_rejected_after_intent_deadline() {
+        let f = setup();
+        let mut params = make_params(&f.env, &f.owner, 14, 1_000_000_000);
+        params.ttl_sec = 100;
+        params.auction_duration_sec = 30;
+        let id = params.intent_id.clone();
+        f.escrow.create_intent(&params);
+        f.escrow.open_auction(&id);
+
+        f.env.ledger().set_timestamp(10_150);
+        let res = f.escrow.try_dispatch_direct_route(&id);
+        assert!(res.is_err());
+        assert_eq!(f.escrow.get_intent(&id).unwrap().state, SagaState::AuctionOpen);
     }
 
     #[test]
