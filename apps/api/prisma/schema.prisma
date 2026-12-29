@@ -112,7 +112,8 @@ model Intent {
   destTxHash        String?
   errorReason       String?
   auctionDeadlineMs BigInt
-  deadlineMs        BigInt
+  fillDeadlineMs    BigInt
+  refundDeadlineMs  BigInt
   createdAtMs       BigInt
   updatedAtMs       BigInt
   createdAt         DateTime        @default(now())

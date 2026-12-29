@@ -102,6 +102,71 @@ describe("IntentsService", () => {
     expect(svc.canTransition("TIMED_OUT", "REFUNDED")).toBe(true);
     expect(svc.canTransition("INTENT_CREATED", "SETTLED")).toBe(false);
   });
+
+  it("stores fill and refund deadlines with default 6-hour grace", async () => {
+    const prisma = {
+      $transaction: vi.fn(async (fn: any) => {
+        const tx = {
+          intent: {
+            create: vi.fn(async (data: any) => ({
+              ...data.data,
+            })),
+          },
+          intentEvent: { create: vi.fn(async (d: any) => d) },
+          railJob: { create: vi.fn(async (d: any) => d) },
+        };
+        return fn(tx);
+      }),
+    } as unknown as PrismaService;
+    const stream = { emitSagaUpdate: vi.fn() } as unknown as SagaStreamGateway;
+    const service = new IntentsService(prisma, stream);
+
+    const intent = await service.createIntent({
+      ownerAddress: "GOWNER",
+      destChain: "base-sepolia",
+      destRecipient: "0x000000000000000000000000000000000000dEaD",
+      assetId: "bAAPL",
+      amountIn7d: "2000000000",
+      maxSlippageBps: 50,
+      ttlSec: 300,
+      auctionDurationSec: 30,
+    });
+
+    expect(intent.fillDeadlineMs - intent.refundDeadlineMs).toBe(-21_600_000n);
+    expect(intent.fillDeadlineMs).toBeGreaterThan(BigInt(Date.now() - 1_000));
+  });
+
+  it("uses overridden REFUND_GRACE_SEC when creating an intent", async () => {
+    vi.stubEnv("REFUND_GRACE_SEC", "900");
+    try {
+      const prisma = {
+        $transaction: vi.fn(async (fn: any) => {
+          const tx = {
+            intent: { create: vi.fn(async (data: any) => ({ ...data.data })) },
+            intentEvent: { create: vi.fn(async (d: any) => d) },
+            railJob: { create: vi.fn(async (d: any) => d) },
+          };
+          return fn(tx);
+        }),
+      } as unknown as PrismaService;
+      const stream = { emitSagaUpdate: vi.fn() } as unknown as SagaStreamGateway;
+      const service = new IntentsService(prisma, stream);
+
+      const intent = await service.createIntent({
+        ownerAddress: "GOWNER",
+        destChain: "base-sepolia",
+        destRecipient: "0x000000000000000000000000000000000000dEaD",
+        assetId: "bAAPL",
+        amountIn7d: "2000000000",
+        maxSlippageBps: 50,
+        ttlSec: 300,
+      });
+
+      expect(intent.refundDeadlineMs - intent.fillDeadlineMs).toBe(900_000n);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });
 
 describe("verifyStellarMessageSignature (Ed25519 + SEP-53)", () => {

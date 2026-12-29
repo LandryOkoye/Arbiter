@@ -2,12 +2,14 @@ import { Account, Keypair, rpc, xdr } from "@stellar/stellar-sdk";
 import type { PrismaClient } from "@prisma/client";
 import { describe, expect, it, vi } from "vitest";
 import { LiveSorobanExecutor, waitForSorobanConfirmation } from "./executor/live-clients.js";
+import { shouldTriggerTimeoutRefund } from "./executor/gear-b.js";
 import { AgentRunner } from "./runner.js";
 
 type IntentRow = {
   intentId: string;
   state: string;
-  deadlineMs: bigint;
+  fillDeadlineMs: bigint;
+  refundDeadlineMs: bigint;
   stellarTxHash: string | null;
   updatedAtMs?: bigint;
 };
@@ -58,12 +60,35 @@ function createFakePrisma(seed: { intents?: IntentRow[]; jobs?: JobRow[] } = {})
         if (where?.stellarTxHash?.not === null) {
           rows = rows.filter((intent) => intent.stellarTxHash !== null);
         }
-        if (where?.deadlineMs?.lte !== undefined) {
+        if (where?.OR) {
+          rows = rows.filter((row) =>
+            (where.OR as any[]).some((clause) => {
+              if (clause.state?.in && !clause.state.in.includes(row.state)) return false;
+              if (
+                clause.fillDeadlineMs?.lte !== undefined &&
+                row.fillDeadlineMs > clause.fillDeadlineMs.lte
+              ) {
+                return false;
+              }
+              if (
+                clause.refundDeadlineMs?.lte !== undefined &&
+                row.refundDeadlineMs > clause.refundDeadlineMs.lte
+              ) {
+                return false;
+              }
+              return true;
+            }),
+          );
+        } else if (where?.deadlineMs?.lte !== undefined) {
           rows = rows.filter((intent) => intent.deadlineMs <= where.deadlineMs.lte);
         }
-        if (orderBy?.deadlineMs) {
+        if (orderBy?.fillDeadlineMs) {
           rows.sort((a, b) =>
-            a.deadlineMs < b.deadlineMs ? -1 : a.deadlineMs > b.deadlineMs ? 1 : 0,
+            a.fillDeadlineMs < b.fillDeadlineMs ? -1 : a.fillDeadlineMs > b.fillDeadlineMs ? 1 : 0,
+          );
+        } else if (orderBy?.deadlineMs) {
+          rows.sort((a, b) =>
+            a.fillDeadlineMs < b.fillDeadlineMs ? -1 : a.fillDeadlineMs > b.fillDeadlineMs ? 1 : 0,
           );
         }
         return rows.slice(0, take ?? 25);
@@ -118,10 +143,12 @@ function createFakeExecutor() {
 }
 
 function expiredIntent(overrides: Partial<IntentRow> = {}): IntentRow {
+  const now = Date.now();
   return {
     intentId: "0x" + "11".repeat(32),
     state: "AUCTION_OPEN",
-    deadlineMs: BigInt(Date.now() - 60_000),
+    fillDeadlineMs: BigInt(now - 60_000),
+    refundDeadlineMs: BigInt(now + 21_540_000),
     stellarTxHash: "stellar-tx",
     ...overrides,
   };
@@ -164,7 +191,10 @@ describe("AgentRunner timeout guardian", () => {
   });
 
   it("resumes directly at refund on the next tick after timeout succeeds but refund fails", async () => {
-    const intent = expiredIntent({ state: "LEG_DISPATCHED" });
+    const intent = expiredIntent({
+      state: "LEG_DISPATCHED",
+      refundDeadlineMs: BigInt(Date.now() - 10_000),
+    });
     const { prisma, intents, events } = createFakePrisma({ intents: [intent] });
     const executor = createFakeExecutor();
     let chainState = "LEG_DISPATCHED";
@@ -207,20 +237,20 @@ describe("AgentRunner timeout guardian", () => {
     const filler = Array.from({ length: 30 }, (_, index) =>
       expiredIntent({
         intentId: "0x" + (index + 100).toString(16).padStart(64, "0"),
-        deadlineMs: BigInt(now + 60_000),
+        fillDeadlineMs: BigInt(now + 60_000),
       }),
     );
     const expiredLater = expiredIntent({
       intentId: "0x" + "31".repeat(32),
-      deadlineMs: BigInt(now - 1_000),
+      fillDeadlineMs: BigInt(now - 1_000),
     });
     const expiredSooner = expiredIntent({
       intentId: "0x" + "32".repeat(32),
-      deadlineMs: BigInt(now - 10_000),
+      fillDeadlineMs: BigInt(now - 10_000),
     });
     const noHash = expiredIntent({
       intentId: "0x" + "33".repeat(32),
-      deadlineMs: BigInt(now - 20_000),
+      fillDeadlineMs: BigInt(now - 20_000),
       stellarTxHash: null,
     });
     const { prisma, intents, spies } = createFakePrisma({
@@ -233,12 +263,30 @@ describe("AgentRunner timeout guardian", () => {
     await runner.tick();
 
     const call = spies.intent.findMany.mock.calls[0][0] as {
-      where: { deadlineMs: { lte: bigint }; stellarTxHash: { not: null } };
-      orderBy: { deadlineMs: string };
+      where: {
+        OR: Array<{
+          state?: { in: string[] };
+          fillDeadlineMs?: { lte: bigint };
+          refundDeadlineMs?: { lte: bigint };
+        }>;
+        stellarTxHash: { not: null };
+      };
+      orderBy: { fillDeadlineMs: string };
     };
-    expect(typeof call.where.deadlineMs.lte).toBe("bigint");
+    const fillClause = call.where.OR.find((clause: any) => clause.fillDeadlineMs);
+    const refundClause = call.where.OR.find((clause: any) => clause.refundDeadlineMs);
+    expect(Array.isArray(call.where.OR)).toBe(true);
+    expect(fillClause).toEqual({
+      state: { in: ["INTENT_CREATED", "AUCTION_OPEN", "TIMED_OUT"] },
+      fillDeadlineMs: { lte: expect.any(BigInt) },
+    });
+    expect(refundClause).toEqual({
+      state: "LEG_DISPATCHED",
+      refundDeadlineMs: { lte: expect.any(BigInt) },
+    });
+    expect(typeof fillClause.fillDeadlineMs.lte).toBe("bigint");
     expect(call.where.stellarTxHash).toEqual({ not: null });
-    expect(call.orderBy).toEqual({ deadlineMs: "asc" });
+    expect(call.orderBy).toEqual({ fillDeadlineMs: "asc" });
     expect(executor.getIntent.mock.calls.map(([intentId]) => intentId)).toEqual([
       expiredSooner.intentId,
       expiredLater.intentId,
@@ -270,7 +318,10 @@ describe("AgentRunner timeout guardian", () => {
   });
 
   it("syncs TIMED_OUT after a confirmation timeout and resumes at refund", async () => {
-    const intent = expiredIntent({ state: "LEG_DISPATCHED" });
+    const intent = expiredIntent({
+      state: "LEG_DISPATCHED",
+      refundDeadlineMs: BigInt(Date.now() - 10_000),
+    });
     const { prisma, intents, events } = createFakePrisma({ intents: [intent] });
     const executor = createFakeExecutor();
     executor.getIntent.mockResolvedValue("TIMED_OUT");
@@ -311,7 +362,11 @@ describe("AgentRunner timeout guardian", () => {
   });
 
   it("skips a pending OPEN_AUCTION job when the intent is already REFUNDED", async () => {
-    const intent = expiredIntent({ state: "REFUNDED", deadlineMs: BigInt(Date.now() + 60_000) });
+    const intent = expiredIntent({
+      state: "REFUNDED",
+      fillDeadlineMs: BigInt(Date.now() + 60_000),
+      refundDeadlineMs: BigInt(Date.now() + 60_000),
+    });
     const job: JobRow = {
       id: "job-1",
       intentId: intent.intentId,
@@ -331,6 +386,81 @@ describe("AgentRunner timeout guardian", () => {
     expect(intents.get(intent.intentId)?.state).toBe("REFUNDED");
     expect(jobs.get(job.id)?.status).toBe("COMPLETED");
     expect(events).toHaveLength(0);
+  });
+
+  it("does not return LEG_DISPATCHED rows still inside refund grace", async () => {
+    const now = Date.now();
+    const inGrace = expiredIntent({
+      intentId: "0x" + "aa".repeat(32),
+      state: "LEG_DISPATCHED",
+      fillDeadlineMs: BigInt(now - 60_000),
+      refundDeadlineMs: BigInt(now + 21_600_000),
+    });
+    const expired = expiredIntent({
+      intentId: "0x" + "bb".repeat(32),
+      state: "AUCTION_OPEN",
+      fillDeadlineMs: BigInt(now - 10_000),
+      refundDeadlineMs: BigInt(now + 21_600_000),
+    });
+    const executor = createFakeExecutor();
+    executor.getIntent.mockResolvedValue("AUCTION_OPEN");
+    const { prisma, spies, intents } = createFakePrisma({ intents: [inGrace, expired] });
+
+    const runner = new AgentRunner(prisma, 3_000, executor);
+    await runner.tick();
+
+    const call = spies.intent.findMany.mock.calls[0][0] as { where: any };
+    expect(call.where.OR.some((clause: any) => clause.state === "LEG_DISPATCHED")).toBe(true);
+    expect(executor.getIntent).toHaveBeenCalledWith(expired.intentId);
+    expect(executor.getIntent).not.toHaveBeenCalledWith(inGrace.intentId);
+    expect(intents.get(inGrace.intentId)?.state).toBe("LEG_DISPATCHED");
+    expect(intents.get(expired.intentId)?.state).toBe("REFUNDED");
+  });
+
+  it("times out and refunds LEG_DISPATCHED after refund deadline but not during grace", async () => {
+    const now = Date.now();
+    const intent = expiredIntent({
+      intentId: "0x" + "cc".repeat(32),
+      state: "LEG_DISPATCHED",
+      fillDeadlineMs: BigInt(now - 120_000),
+      refundDeadlineMs: BigInt(now + 60_000),
+    });
+    const executor = createFakeExecutor();
+    executor.getIntent.mockResolvedValue("LEG_DISPATCHED");
+    const { prisma, intents } = createFakePrisma({ intents: [intent] });
+
+    const runner = new AgentRunner(prisma, 3_000, executor);
+    await runner.tick();
+
+    expect(executor.timeoutIntent).not.toHaveBeenCalled();
+    expect(executor.refundIntent).not.toHaveBeenCalled();
+    expect(intents.get(intent.intentId)?.state).toBe("LEG_DISPATCHED");
+
+    const pastRefund = expiredIntent({
+      intentId: "0x" + "dd".repeat(32),
+      state: "LEG_DISPATCHED",
+      fillDeadlineMs: BigInt(now - 120_000),
+      refundDeadlineMs: BigInt(now - 10_000),
+    });
+    const pastExecutor = createFakeExecutor();
+    pastExecutor.getIntent.mockResolvedValue("LEG_DISPATCHED");
+    const { prisma: pastPrisma, intents: pastIntents } = createFakePrisma({
+      intents: [pastRefund],
+    });
+
+    const pastRunner = new AgentRunner(pastPrisma, 3_000, pastExecutor);
+    await pastRunner.tick();
+
+    expect(pastExecutor.timeoutIntent).toHaveBeenCalledTimes(1);
+    expect(pastExecutor.refundIntent).toHaveBeenCalledTimes(1);
+    expect(pastIntents.get(pastRefund.intentId)?.state).toBe("REFUNDED");
+  });
+
+  it("enforces exact deadline boundaries in shouldTriggerTimeoutRefund", () => {
+    const deadline = Date.now();
+    expect(shouldTriggerTimeoutRefund(deadline, deadline)).toBe(false);
+    expect(shouldTriggerTimeoutRefund(deadline, deadline + 1)).toBe(true);
+    expect(shouldTriggerTimeoutRefund(deadline, deadline - 1)).toBe(false);
   });
 });
 

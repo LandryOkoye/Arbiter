@@ -16,6 +16,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { evmAddressToBytes32 } from "@arbiter/types";
 import { PrismaService } from "../prisma/prisma.module";
 import { SagaStreamGateway } from "../realtime/realtime.module";
+import { resolveRefundGraceSec } from "@arbiter/config";
 
 const VALID_TRANSITIONS: Record<string, string[]> = {
   INTENT_CREATED: ["AUCTION_OPEN", "TIMED_OUT", "REFUNDED"],
@@ -189,6 +190,9 @@ export class IntentsService {
     const intentId = "0x" + randomBytes(32).toString("hex");
     const auctionDurationMs = (dto.auctionDurationSec ?? 30) * 1000;
     const ttlMs = (dto.ttlSec ?? 300) * 1000;
+    const refundGraceMs = resolveRefundGraceSec(process.env.REFUND_GRACE_SEC) * 1000;
+    const fillDeadlineMs = BigInt(now + ttlMs);
+    const refundDeadlineMs = fillDeadlineMs + BigInt(refundGraceMs);
 
     const intent = await this.prisma.$transaction(async (tx) => {
       const created = await tx.intent.create({
@@ -209,7 +213,8 @@ export class IntentsService {
           benchmarkRoute: quote,
           state: "INTENT_CREATED",
           auctionDeadlineMs: BigInt(now + auctionDurationMs),
-          deadlineMs: BigInt(now + ttlMs),
+          fillDeadlineMs,
+          refundDeadlineMs,
           createdAtMs: BigInt(now),
           updatedAtMs: BigInt(now),
         },

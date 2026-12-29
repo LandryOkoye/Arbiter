@@ -126,7 +126,8 @@ pub struct IntentState {
     pub gear: ExecutionGear,
     pub settlement_recipient: Address,
     pub auction_deadline_sec: u64,
-    pub deadline_sec: u64,
+    pub fill_deadline_sec: u64,
+    pub refund_deadline_sec: u64,
     pub created_at_sec: u64,
 }
 
@@ -174,6 +175,7 @@ pub enum EscrowDataKey {
     Deps,
     Parity,
     TokenDecimals(BytesN<32>),
+    RefundGrace,
     Intent(BytesN<32>),
 }
 
@@ -204,7 +206,8 @@ pub struct IntentDispatchedSagaEvent {
     pub intent_id: BytesN<32>,
     pub gear: ExecutionGear,
     pub solver: String,
-    pub deadline_sec: u64,
+    pub fill_deadline_sec: u64,
+    pub refund_deadline_sec: u64,
 }
 
 #[contractevent]
@@ -237,6 +240,9 @@ pub struct IntentRefundedSagaEvent {
 /// `LEG_DISPATCHED -> TIMED_OUT -> REFUNDED`).
 #[contract]
 pub struct IntentEscrowContract;
+
+const MIN_REFUND_GRACE_SEC: u64 = 15 * 60;
+const DEFAULT_REFUND_GRACE_SEC: u64 = 6 * 60 * 60;
 
 fn deps(env: &Env) -> Result<DepsConfig, ArbiterError> {
     env.storage()
@@ -279,6 +285,9 @@ impl IntentEscrowContract {
             .instance()
             .set(&EscrowDataKey::Deps, &deps_cfg);
         env.storage().instance().set(&EscrowDataKey::Parity, &parity);
+        env.storage()
+            .instance()
+            .set(&EscrowDataKey::RefundGrace, &DEFAULT_REFUND_GRACE_SEC);
         extend_instance_ttl(&env);
         Ok(())
     }
@@ -299,6 +308,32 @@ impl IntentEscrowContract {
         env.storage()
             .instance()
             .get(&EscrowDataKey::Parity)
+            .ok_or(ArbiterError::NotInitialized)
+    }
+
+    /// Admin-configured refund grace in seconds. Minimum 15 minutes; testnet default 6 hours.
+    /// Changing this only affects new intents; stored intent deadlines are immutable.
+    pub fn set_refund_grace(env: Env, refund_grace_sec: u64) -> Result<(), ArbiterError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&EscrowDataKey::Admin)
+            .ok_or(ArbiterError::NotInitialized)?;
+        admin.require_auth();
+        if refund_grace_sec < MIN_REFUND_GRACE_SEC {
+            return Err(ArbiterError::InvalidAmount);
+        }
+        env.storage()
+            .instance()
+            .set(&EscrowDataKey::RefundGrace, &refund_grace_sec);
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    pub fn get_refund_grace(env: Env) -> Result<u64, ArbiterError> {
+        env.storage()
+            .instance()
+            .get(&EscrowDataKey::RefundGrace)
             .ok_or(ArbiterError::NotInitialized)
     }
 
@@ -392,6 +427,13 @@ impl IntentEscrowContract {
         policy.record_commitment(&params.owner, &params.asset_id, &params.amount_in_7d);
 
         let now = env.ledger().timestamp();
+        let refund_grace = env
+            .storage()
+            .instance()
+            .get(&EscrowDataKey::RefundGrace)
+            .unwrap_or(DEFAULT_REFUND_GRACE_SEC);
+        let fill_deadline_sec = now.saturating_add(params.ttl_sec);
+        let refund_deadline_sec = fill_deadline_sec.saturating_add(refund_grace);
         let state = IntentState {
             intent_id: params.intent_id.clone(),
             owner: params.owner.clone(),
@@ -408,7 +450,8 @@ impl IntentEscrowContract {
             gear: ExecutionGear::DirectRoute,
             settlement_recipient: d.direct_executor.clone(),
             auction_deadline_sec: now.saturating_add(params.auction_duration_sec),
-            deadline_sec: now.saturating_add(params.ttl_sec),
+            fill_deadline_sec,
+            refund_deadline_sec,
             created_at_sec: now,
         };
         env.storage().persistent().set(&key, &state);
@@ -509,7 +552,7 @@ impl IntentEscrowContract {
         if env.ledger().timestamp() > st.auction_deadline_sec {
             return Err(ArbiterError::AuctionClosed);
         }
-        if env.ledger().timestamp() > st.deadline_sec {
+        if env.ledger().timestamp() > st.fill_deadline_sec {
             return Err(ArbiterError::IntentExpired);
         }
         if promised_out_raw < st.min_out_raw {
@@ -538,7 +581,8 @@ impl IntentEscrowContract {
             intent_id,
             gear: ExecutionGear::SolverAuction,
             solver: solver_label,
-            deadline_sec: st.deadline_sec,
+            fill_deadline_sec: st.fill_deadline_sec,
+            refund_deadline_sec: st.refund_deadline_sec,
         }
         .publish(&env);
         Ok(())
@@ -564,7 +608,7 @@ impl IntentEscrowContract {
         if env.ledger().timestamp() < st.auction_deadline_sec {
             return Err(ArbiterError::AuctionStillOpen);
         }
-        if env.ledger().timestamp() > st.deadline_sec {
+        if env.ledger().timestamp() > st.fill_deadline_sec {
             return Err(ArbiterError::IntentExpired);
         }
 
@@ -588,7 +632,8 @@ impl IntentEscrowContract {
             intent_id,
             gear: ExecutionGear::DirectRoute,
             solver: label,
-            deadline_sec: st.deadline_sec,
+            fill_deadline_sec: st.fill_deadline_sec,
+            refund_deadline_sec: st.refund_deadline_sec,
         }
         .publish(&env);
         Ok(())
@@ -612,7 +657,7 @@ impl IntentEscrowContract {
             .get(&key)
             .ok_or(ArbiterError::IntentNotFound)?;
         transition(st.state, SagaState::Settled)?;
-        if proof.filled_at_sec > st.deadline_sec {
+        if proof.filled_at_sec > st.fill_deadline_sec {
             return Err(ArbiterError::IntentExpired);
         }
         if proof.chain != st.dest_chain {
@@ -683,7 +728,8 @@ impl IntentEscrowContract {
         Ok(())
     }
 
-    /// Timeout branch (permissionless after `deadline_sec`):
+    /// Timeout branch (permissionless after `fill_deadline_sec` for pre-dispatch states and
+    /// after `refund_deadline_sec` for `LEG_DISPATCHED` states):
     /// `INTENT_CREATED | AUCTION_OPEN | LEG_DISPATCHED -> TIMED_OUT`.
     pub fn timeout_intent(env: Env, intent_id: BytesN<32>) -> Result<(), ArbiterError> {
         let key = EscrowDataKey::Intent(intent_id.clone());
@@ -693,7 +739,11 @@ impl IntentEscrowContract {
             .get(&key)
             .ok_or(ArbiterError::IntentNotFound)?;
         transition(st.state, SagaState::TimedOut)?;
-        if env.ledger().timestamp() <= st.deadline_sec {
+        let deadline = match st.state {
+            SagaState::LegDispatched => st.refund_deadline_sec,
+            _ => st.fill_deadline_sec,
+        };
+        if env.ledger().timestamp() <= deadline {
             return Err(ArbiterError::IntentNotTimedOut);
         }
         st.state = SagaState::TimedOut;
@@ -708,8 +758,8 @@ impl IntentEscrowContract {
         Ok(())
     }
 
-    /// Refund branch (permissionless once `TIMED_OUT`, or directly after `deadline_sec`
-    /// from pre-dispatch states `INTENT_CREATED | AUCTION_OPEN`).
+    /// Refund branch (permissionless once `TIMED_OUT`, or directly after `fill_deadline_sec`
+    /// with no grace from pre-dispatch states `INTENT_CREATED | AUCTION_OPEN`).
     pub fn refund_intent(env: Env, intent_id: BytesN<32>) -> Result<i128, ArbiterError> {
         let key = EscrowDataKey::Intent(intent_id.clone());
         let mut st: IntentState = env
@@ -718,7 +768,7 @@ impl IntentEscrowContract {
             .get(&key)
             .ok_or(ArbiterError::IntentNotFound)?;
         if matches!(st.state, SagaState::IntentCreated | SagaState::AuctionOpen)
-            && env.ledger().timestamp() <= st.deadline_sec
+            && env.ledger().timestamp() <= st.fill_deadline_sec
         {
             return Err(ArbiterError::IntentNotTimedOut);
         }
@@ -1004,8 +1054,12 @@ mod tests {
         f.env.ledger().set_timestamp(10_040);
         f.escrow.dispatch_direct_route(&id);
 
-        // Deadline passes without fill proof -> TIMED_OUT -> REFUNDED
-        f.env.ledger().set_timestamp(10_350);
+        // fill_deadline passes but refund grace has not elapsed: timeout is still rejected
+        f.env.ledger().set_timestamp(10_301);
+        assert!(f.escrow.try_timeout_intent(&id).is_err());
+
+        // After refund_deadline (fill_deadline + default 6h grace) timeout and refund proceed
+        f.env.ledger().set_timestamp(10_300 + DEFAULT_REFUND_GRACE_SEC + 1);
         f.escrow.timeout_intent(&id);
         assert_eq!(f.escrow.get_intent(&id).unwrap().state, SagaState::TimedOut);
 
@@ -1248,5 +1302,193 @@ mod tests {
         wrong_router.router = b32(&f2.env, 0x77);
         let payload2 = encode_fill_proof(&f2.env, &wrong_router).unwrap();
         assert!(f2.escrow.try_settle_intent(&payload2).is_err());
+    }
+
+    #[test]
+    fn test_refund_grace_default_admin_config_and_stored_deadlines() {
+        let f = setup();
+        assert_eq!(f.escrow.get_refund_grace(), DEFAULT_REFUND_GRACE_SEC);
+
+        let params = make_params(&f.env, &f.owner, 24, 2_500_000_000);
+        let id = params.intent_id.clone();
+        f.escrow.create_intent(&params);
+        let st = f.escrow.get_intent(&id).unwrap();
+        assert_eq!(st.fill_deadline_sec, 10_300);
+        assert_eq!(
+            st.refund_deadline_sec,
+            10_300 + DEFAULT_REFUND_GRACE_SEC
+        );
+
+        assert!(f.escrow.try_set_refund_grace(&899).is_err());
+        f.escrow.set_refund_grace(&900);
+        assert_eq!(f.escrow.get_refund_grace(), 900);
+
+        // Existing intent keeps the grace that was configured when it was created.
+        assert_eq!(
+            f.escrow.get_intent(&id).unwrap().refund_deadline_sec,
+            10_300 + DEFAULT_REFUND_GRACE_SEC
+        );
+
+        let params2 = make_params(&f.env, &f.owner, 25, 2_500_000_000);
+        let id2 = params2.intent_id.clone();
+        f.escrow.create_intent(&params2);
+        assert_eq!(f.escrow.get_intent(&id2).unwrap().refund_deadline_sec, 10_300 + 900);
+    }
+
+    #[test]
+    fn test_leg_dispatched_timeout_respects_refund_deadline() {
+        let f = setup();
+        let params = make_params(&f.env, &f.owner, 26, 1_000_000_000);
+        let id = params.intent_id.clone();
+        f.escrow.create_intent(&params);
+        f.escrow.open_auction(&id);
+        f.env.ledger().set_timestamp(10_040);
+        f.escrow.dispatch_direct_route(&id);
+
+        // During refund grace: timeout is rejected.
+        f.env.ledger().set_timestamp(10_300);
+        assert!(f.escrow.try_timeout_intent(&id).is_err());
+
+        // Exactly at refund_deadline: still not timed out.
+        f.env.ledger().set_timestamp(10_300 + DEFAULT_REFUND_GRACE_SEC);
+        assert!(f.escrow.try_timeout_intent(&id).is_err());
+
+        // One second after refund_deadline: timeout then refund.
+        f.env.ledger().set_timestamp(10_300 + DEFAULT_REFUND_GRACE_SEC + 1);
+        f.escrow.timeout_intent(&id);
+        assert_eq!(f.escrow.get_intent(&id).unwrap().state, SagaState::TimedOut);
+
+        let refunded = f.escrow.refund_intent(&id);
+        assert_eq!(refunded, 1_000_000_000);
+        assert_eq!(f.escrow.get_intent(&id).unwrap().state, SagaState::Refunded);
+    }
+
+    #[test]
+    fn test_leg_dispatched_settles_on_time_proof_even_after_refund_deadline() {
+        let f = setup();
+        let params = make_params(&f.env, &f.owner, 27, 1_000_000_000);
+        let id = params.intent_id.clone();
+        f.escrow.create_intent(&params);
+        f.escrow.open_auction(&id);
+        f.env.ledger().set_timestamp(10_040);
+        f.escrow.dispatch_direct_route(&id);
+
+        // Advance past refund_deadline without timing out; an on-time fill proof still settles.
+        f.env.ledger().set_timestamp(10_300 + DEFAULT_REFUND_GRACE_SEC + 1);
+        let proof = FillProof {
+            intent_id: id.clone(),
+            chain: String::from_str(&f.env, "base-sepolia"),
+            router: b32(&f.env, 0x88),
+            token: b32(&f.env, 0x22),
+            recipient: b32(&f.env, 0x33),
+            filler: b32(&f.env, 0x55),
+            amount_in_6d: 100_000_000,
+            amount_out_raw: 1_050_000,
+            filled_at_sec: 10_300, // exactly at fill_deadline
+            nonce: 1,
+        };
+        let payload = encode_fill_proof(&f.env, &proof).unwrap();
+        f.escrow.settle_intent(&payload);
+        assert_eq!(f.escrow.get_intent(&id).unwrap().state, SagaState::Settled);
+    }
+
+    #[test]
+    fn test_leg_dispatched_rejects_settle_after_timeout() {
+        let f = setup();
+        let params = make_params(&f.env, &f.owner, 28, 1_000_000_000);
+        let id = params.intent_id.clone();
+        f.escrow.create_intent(&params);
+        f.escrow.open_auction(&id);
+        f.env.ledger().set_timestamp(10_040);
+        f.escrow.dispatch_direct_route(&id);
+
+        f.env.ledger().set_timestamp(10_300 + DEFAULT_REFUND_GRACE_SEC + 1);
+        f.escrow.timeout_intent(&id);
+
+        let mut proof = valid_gear_a_proof(&f.env, &id);
+        proof.filled_at_sec = 10_300;
+        let payload = encode_fill_proof(&f.env, &proof).unwrap();
+        assert!(f.escrow.try_settle_intent(&payload).is_err());
+        assert_eq!(f.escrow.get_intent(&id).unwrap().state, SagaState::TimedOut);
+    }
+
+    #[test]
+    fn test_leg_dispatched_rejects_fill_proof_after_fill_deadline() {
+        let f = setup();
+        let params = make_params(&f.env, &f.owner, 29, 1_000_000_000);
+        let id = params.intent_id.clone();
+        f.escrow.create_intent(&params);
+        f.escrow.open_auction(&id);
+        f.env.ledger().set_timestamp(10_040);
+        f.escrow.dispatch_direct_route(&id);
+
+        f.env.ledger().set_timestamp(10_301);
+        let mut proof = valid_gear_a_proof(&f.env, &id);
+        proof.filled_at_sec = 10_301;
+        let payload = encode_fill_proof(&f.env, &proof).unwrap();
+        assert!(f.escrow.try_settle_intent(&payload).is_err());
+        assert_eq!(f.escrow.get_intent(&id).unwrap().state, SagaState::LegDispatched);
+    }
+
+    #[test]
+    fn test_pre_dispatch_refund_and_timeout_use_fill_deadline_not_grace() {
+        let f = setup();
+        let params = make_params(&f.env, &f.owner, 30, 1_000_000_000);
+        let params2 = make_params(&f.env, &f.owner, 31, 1_000_000_000);
+        let id = params.intent_id.clone();
+        let id2 = params2.intent_id.clone();
+        f.escrow.create_intent(&params);
+        f.escrow.create_intent(&params2);
+
+        // Exactly at fill_deadline: pre-dispatch refund/timeout are still rejected.
+        f.env.ledger().set_timestamp(10_300);
+        assert!(f.escrow.try_refund_intent(&id).is_err());
+        assert!(f.escrow.try_timeout_intent(&id2).is_err());
+
+        // One second after fill_deadline: direct refund and timeout proceed without grace.
+        f.env.ledger().set_timestamp(10_301);
+        let refunded = f.escrow.refund_intent(&id);
+        assert_eq!(refunded, 1_000_000_000);
+        assert_eq!(f.escrow.get_intent(&id).unwrap().state, SagaState::Refunded);
+
+        f.escrow.timeout_intent(&id2);
+        assert_eq!(f.escrow.get_intent(&id2).unwrap().state, SagaState::TimedOut);
+        let refunded2 = f.escrow.refund_intent(&id2);
+        assert_eq!(refunded2, 1_000_000_000);
+        assert_eq!(f.escrow.get_intent(&id2).unwrap().state, SagaState::Refunded);
+    }
+
+    #[test]
+    fn test_dispatch_allowed_at_fill_deadline_and_rejected_after() {
+        let f = setup();
+        let mut params = make_params(&f.env, &f.owner, 32, 1_000_000_000);
+        params.ttl_sec = 300;
+        params.auction_duration_sec = 600;
+        let id = params.intent_id.clone();
+        f.escrow.create_intent(&params);
+        f.escrow.open_auction(&id);
+
+        // At fill_deadline, while the auction window is still open, dispatch succeeds.
+        f.env.ledger().set_timestamp(10_300);
+        assert!(f.escrow
+            .try_select_solver_and_dispatch(
+                &id,
+                &f.solver,
+                &String::from_str(&f.env, "solver-alpha"),
+                &1_050_000,
+                &b32(&f.env, 0x44),
+            )
+            .is_ok());
+        assert_eq!(f.escrow.get_intent(&id).unwrap().state, SagaState::LegDispatched);
+
+        let params2 = make_params(&f.env, &f.owner, 33, 1_000_000_000);
+        let id2 = params2.intent_id.clone();
+        f.escrow.create_intent(&params2);
+        f.escrow.open_auction(&id2);
+
+        // One second after fill_deadline, while the auction window is still open, dispatch fails.
+        f.env.ledger().set_timestamp(10_301);
+        assert!(f.escrow.try_dispatch_direct_route(&id2).is_err());
+        assert_eq!(f.escrow.get_intent(&id2).unwrap().state, SagaState::AuctionOpen);
     }
 }

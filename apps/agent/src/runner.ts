@@ -86,18 +86,33 @@ export class AgentRunner {
     }
 
     // Timeout guardian: read on-chain state and only record confirmed transitions.
-    // Expired rows are filtered and ordered in the query so stale rows cannot starve them.
+    // The applicable deadline is chosen by state inside the query: pre-dispatch rows use
+    // fillDeadlineMs, while LEG_DISPATCHED rows use refundDeadlineMs. Rows still inside a
+    // refund grace period are excluded so they cannot fill the batch and starve pre-dispatch rows.
     const inflight = await this.prisma.intent.findMany({
       where: {
         state: { in: ["INTENT_CREATED", "AUCTION_OPEN", "LEG_DISPATCHED", "TIMED_OUT"] },
         stellarTxHash: { not: null },
-        deadlineMs: { lte: BigInt(nowMs) },
+        OR: [
+          {
+            state: { in: ["INTENT_CREATED", "AUCTION_OPEN", "TIMED_OUT"] },
+            fillDeadlineMs: { lte: BigInt(nowMs) },
+          },
+          {
+            state: "LEG_DISPATCHED",
+            refundDeadlineMs: { lte: BigInt(nowMs) },
+          },
+        ],
       },
-      orderBy: { deadlineMs: "asc" },
+      orderBy: { fillDeadlineMs: "asc" },
       take: 25,
     });
     for (const intent of inflight) {
-      if (!shouldTriggerTimeoutRefund(Number(intent.deadlineMs), nowMs)) continue;
+      const deadlineMs =
+        intent.state === "LEG_DISPATCHED"
+          ? Number(intent.refundDeadlineMs)
+          : Number(intent.fillDeadlineMs);
+      if (!shouldTriggerTimeoutRefund(deadlineMs, nowMs)) continue;
       try {
         await this.processTimeoutGuardian(intent, nowMs);
       } catch (err) {
@@ -226,6 +241,7 @@ export class AgentRunner {
     } else if (step === "DISPATCH_DIRECT_ROUTE" && this.sorobanExecutor) {
       const row = await this.prisma.intent.findUnique({ where: { intentId } });
       if (!row || row.state !== "AUCTION_OPEN") return;
+      if (Number(row.fillDeadlineMs) < nowMs) return;
 
       const txHash = await this.sorobanExecutor.dispatchDirectRoute(intentId);
       await this.prisma.intent.update({

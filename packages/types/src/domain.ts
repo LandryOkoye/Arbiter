@@ -119,7 +119,8 @@ export interface Intent {
   feePaid7d: IntString | null;
   dust7d: IntString | null;
   auctionDeadlineMs: number;
-  deadlineMs: number;
+  fillDeadlineMs: number;
+  refundDeadlineMs: number;
   createdAtMs: number;
   updatedAtMs: number;
 }
