@@ -17,7 +17,11 @@ impl SagaState {
         matches!(
             (self, next),
             (SagaState::IntentCreated, SagaState::AuctionOpen)
+                | (SagaState::IntentCreated, SagaState::TimedOut)
+                | (SagaState::IntentCreated, SagaState::Refunded)
                 | (SagaState::AuctionOpen, SagaState::LegDispatched)
+                | (SagaState::AuctionOpen, SagaState::TimedOut)
+                | (SagaState::AuctionOpen, SagaState::Refunded)
                 | (SagaState::LegDispatched, SagaState::Settled)
                 | (SagaState::LegDispatched, SagaState::TimedOut)
                 | (SagaState::TimedOut, SagaState::Refunded)
