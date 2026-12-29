@@ -1,4 +1,5 @@
 import { ArbiterDestRouterAbi } from "@arbiter/contracts-bindings";
+import type { SagaState } from "@arbiter/types";
 import {
   Address,
   Contract,
@@ -6,6 +7,7 @@ import {
   TransactionBuilder,
   nativeToScVal,
   rpc,
+  scValToNative,
   xdr,
 } from "@stellar/stellar-sdk";
 import {
@@ -50,6 +52,29 @@ export interface SorobanConfirmationOptions {
   attempts?: number;
   intervalMs?: number;
   sleep?: (ms: number) => Promise<void>;
+}
+
+const ON_CHAIN_SAGA_STATES: Record<number, SagaState> = {
+  0: "INTENT_CREATED",
+  1: "AUCTION_OPEN",
+  2: "LEG_DISPATCHED",
+  3: "SETTLED",
+  4: "TIMED_OUT",
+  5: "REFUNDED",
+};
+
+function decodeOnChainSagaState(value: unknown): SagaState {
+  if (typeof value === "number" || typeof value === "bigint") {
+    const state = ON_CHAIN_SAGA_STATES[Number(value)];
+    if (state) return state;
+  }
+  if (
+    typeof value === "string" &&
+    (Object.values(ON_CHAIN_SAGA_STATES) as string[]).includes(value)
+  ) {
+    return value as SagaState;
+  }
+  throw new Error(`Unexpected on-chain intent state: ${String(value)}`);
 }
 
 export async function waitForSorobanConfirmation(
@@ -129,6 +154,34 @@ export class LiveSorobanExecutor {
     return this.invoke(this.cfg.escrowContractId, "dispatch_direct_route", [
       xdr.ScVal.scvBytes(hexToBytes32(intentIdHex)),
     ]);
+  }
+
+  async getIntent(intentIdHex: string): Promise<SagaState | null> {
+    try {
+      const account = await this.server.getAccount(this.signer.publicKey());
+      const tx = new TransactionBuilder(account, {
+        fee: "100",
+        networkPassphrase: this.cfg.networkPassphrase,
+      })
+        .addOperation(
+          new Contract(this.cfg.escrowContractId).call(
+            "get_intent",
+            xdr.ScVal.scvBytes(hexToBytes32(intentIdHex)),
+          ),
+        )
+        .setTimeout(30)
+        .build();
+      const sim = await this.server.simulateTransaction(tx);
+      if (!rpc.Api.isSimulationSuccess(sim)) {
+        throw new Error("simulation failed");
+      }
+      if (!sim.result?.retval) return null;
+      const native = scValToNative(sim.result.retval);
+      if (native === null || native === undefined) return null;
+      return decodeOnChainSagaState((native as { state?: unknown }).state);
+    } catch (err) {
+      throw new Error(`Soroban get_intent failed: ${(err as Error).message}`);
+    }
   }
 
   timeoutIntent(intentIdHex: string) {

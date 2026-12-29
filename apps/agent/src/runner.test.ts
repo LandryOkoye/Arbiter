@@ -1,4 +1,4 @@
-import { Account, Keypair, rpc } from "@stellar/stellar-sdk";
+import { Account, Keypair, rpc, xdr } from "@stellar/stellar-sdk";
 import type { PrismaClient } from "@prisma/client";
 import { describe, expect, it, vi } from "vitest";
 import { LiveSorobanExecutor, waitForSorobanConfirmation } from "./executor/live-clients.js";
@@ -50,11 +50,23 @@ function createFakePrisma(seed: { intents?: IntentRow[]; jobs?: JobRow[] } = {})
       }),
     },
     intent: {
-      findMany: vi.fn(async ({ where, take }: { where?: any; take?: number }) => {
+      findMany: vi.fn(async ({ where, take, orderBy }: { where?: any; take?: number; orderBy?: any }) => {
         const states = where?.state?.in;
-        return [...intents.values()]
-          .filter((intent) => !states || states.includes(intent.state))
-          .slice(0, take ?? 25);
+        let rows = [...intents.values()].filter(
+          (intent) => !states || states.includes(intent.state),
+        );
+        if (where?.stellarTxHash?.not === null) {
+          rows = rows.filter((intent) => intent.stellarTxHash !== null);
+        }
+        if (where?.deadlineMs?.lte !== undefined) {
+          rows = rows.filter((intent) => intent.deadlineMs <= where.deadlineMs.lte);
+        }
+        if (orderBy?.deadlineMs) {
+          rows.sort((a, b) =>
+            a.deadlineMs < b.deadlineMs ? -1 : a.deadlineMs > b.deadlineMs ? 1 : 0,
+          );
+        }
+        return rows.slice(0, take ?? 25);
       }),
       findUnique: vi.fn(async ({ where }: { where: { intentId: string } }) => {
         return intents.get(where.intentId) ?? null;
@@ -94,10 +106,12 @@ function createFakePrisma(seed: { intents?: IntentRow[]; jobs?: JobRow[] } = {})
 function createFakeExecutor() {
   return {
     openAuction: vi.fn(async () => "open-tx"),
+    getIntent: vi.fn(async () => null),
     timeoutIntent: vi.fn(async () => "timeout-tx"),
     refundIntent: vi.fn(async () => "refund-tx"),
   } as unknown as LiveSorobanExecutor & {
     openAuction: ReturnType<typeof vi.fn>;
+    getIntent: ReturnType<typeof vi.fn>;
     timeoutIntent: ReturnType<typeof vi.fn>;
     refundIntent: ReturnType<typeof vi.fn>;
   };
@@ -119,6 +133,7 @@ describe("AgentRunner timeout guardian", () => {
     const healthy = expiredIntent({ intentId: "0x" + "02".repeat(32) });
     const { prisma, intents, events } = createFakePrisma({ intents: [failed, healthy] });
     const executor = createFakeExecutor();
+    executor.getIntent.mockResolvedValue("AUCTION_OPEN");
     executor.refundIntent.mockImplementation(async (intentId: string) => {
       if (intentId === failed.intentId) throw new Error("Soroban refund_intent not confirmed");
       return "refund-ok";
@@ -137,6 +152,7 @@ describe("AgentRunner timeout guardian", () => {
     const intent = expiredIntent({ state: "LEG_DISPATCHED" });
     const { prisma, intents, events } = createFakePrisma({ intents: [intent] });
     const executor = createFakeExecutor();
+    executor.getIntent.mockResolvedValue("LEG_DISPATCHED");
     executor.timeoutIntent.mockRejectedValue(new Error("Soroban timeout_intent not confirmed"));
 
     const runner = new AgentRunner(prisma, 3_000, executor);
@@ -151,6 +167,12 @@ describe("AgentRunner timeout guardian", () => {
     const intent = expiredIntent({ state: "LEG_DISPATCHED" });
     const { prisma, intents, events } = createFakePrisma({ intents: [intent] });
     const executor = createFakeExecutor();
+    let chainState = "LEG_DISPATCHED";
+    executor.getIntent.mockImplementation(async () => chainState);
+    executor.timeoutIntent.mockImplementation(async () => {
+      chainState = "TIMED_OUT";
+      return "timeout-tx";
+    });
     executor.refundIntent.mockRejectedValueOnce(new Error("refund failed"));
 
     const runner = new AgentRunner(prisma, 3_000, executor);
@@ -178,6 +200,114 @@ describe("AgentRunner timeout guardian", () => {
 
     expect(intents.get(intent.intentId)?.state).toBe("AUCTION_OPEN");
     expect(events).toHaveLength(0);
+  });
+
+  it("filters expired hash-backed intents and orders them by deadline in the query", async () => {
+    const now = Date.now();
+    const filler = Array.from({ length: 30 }, (_, index) =>
+      expiredIntent({
+        intentId: "0x" + (index + 100).toString(16).padStart(64, "0"),
+        deadlineMs: BigInt(now + 60_000),
+      }),
+    );
+    const expiredLater = expiredIntent({
+      intentId: "0x" + "31".repeat(32),
+      deadlineMs: BigInt(now - 1_000),
+    });
+    const expiredSooner = expiredIntent({
+      intentId: "0x" + "32".repeat(32),
+      deadlineMs: BigInt(now - 10_000),
+    });
+    const noHash = expiredIntent({
+      intentId: "0x" + "33".repeat(32),
+      deadlineMs: BigInt(now - 20_000),
+      stellarTxHash: null,
+    });
+    const { prisma, intents, spies } = createFakePrisma({
+      intents: [...filler, expiredLater, expiredSooner, noHash],
+    });
+    const executor = createFakeExecutor();
+    executor.getIntent.mockResolvedValue("AUCTION_OPEN");
+
+    const runner = new AgentRunner(prisma, 3_000, executor);
+    await runner.tick();
+
+    const call = spies.intent.findMany.mock.calls[0][0] as {
+      where: { deadlineMs: { lte: bigint }; stellarTxHash: { not: null } };
+      orderBy: { deadlineMs: string };
+    };
+    expect(typeof call.where.deadlineMs.lte).toBe("bigint");
+    expect(call.where.stellarTxHash).toEqual({ not: null });
+    expect(call.orderBy).toEqual({ deadlineMs: "asc" });
+    expect(executor.getIntent.mock.calls.map(([intentId]) => intentId)).toEqual([
+      expiredSooner.intentId,
+      expiredLater.intentId,
+    ]);
+    expect(intents.get(noHash.intentId)?.state).toBe("AUCTION_OPEN");
+    expect(intents.get(expiredSooner.intentId)?.state).toBe("REFUNDED");
+  });
+
+  it("syncs the database to REFUNDED written on-chain by someone else", async () => {
+    const intent = expiredIntent({ state: "AUCTION_OPEN" });
+    const { prisma, intents, events } = createFakePrisma({ intents: [intent] });
+    const executor = createFakeExecutor();
+    executor.getIntent.mockResolvedValue("REFUNDED");
+
+    const runner = new AgentRunner(prisma, 3_000, executor);
+    await runner.tick();
+
+    expect(executor.getIntent).toHaveBeenCalledWith(intent.intentId);
+    expect(executor.timeoutIntent).not.toHaveBeenCalled();
+    expect(executor.refundIntent).not.toHaveBeenCalled();
+    expect(intents.get(intent.intentId)?.state).toBe("REFUNDED");
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        intentId: intent.intentId,
+        state: "REFUNDED",
+        txHash: null,
+      }),
+    );
+  });
+
+  it("syncs TIMED_OUT after a confirmation timeout and resumes at refund", async () => {
+    const intent = expiredIntent({ state: "LEG_DISPATCHED" });
+    const { prisma, intents, events } = createFakePrisma({ intents: [intent] });
+    const executor = createFakeExecutor();
+    executor.getIntent.mockResolvedValue("TIMED_OUT");
+
+    const runner = new AgentRunner(prisma, 3_000, executor);
+    await runner.tick();
+
+    expect(executor.timeoutIntent).not.toHaveBeenCalled();
+    expect(executor.refundIntent).toHaveBeenCalledTimes(1);
+    expect(intents.get(intent.intentId)?.state).toBe("REFUNDED");
+    expect(events.map((e) => e.state)).toEqual(["TIMED_OUT", "REFUNDED"]);
+    expect(events[0]?.txHash).toBeNull();
+  });
+
+  it("does not allow a tick to overlap a tick that is still running", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { prisma, spies } = createFakePrisma();
+    spies.railJob.findMany.mockImplementationOnce(async () => {
+      await gate;
+      return [];
+    });
+    const runner = new AgentRunner(prisma, 3_000);
+
+    const first = runner.tick();
+    await Promise.resolve();
+    await runner.tick();
+
+    expect(spies.railJob.findMany).toHaveBeenCalledTimes(1);
+
+    release();
+    await first;
+    await runner.tick();
+
+    expect(spies.railJob.findMany).toHaveBeenCalledTimes(2);
   });
 
   it("skips a pending OPEN_AUCTION job when the intent is already REFUNDED", async () => {
@@ -237,5 +367,48 @@ describe("Soroban transaction confirmation", () => {
     (executor as unknown as { server: typeof fakeServer }).server = fakeServer;
 
     await expect(executor.refundIntent("0x" + "11".repeat(32))).rejects.toThrow(/not confirmed/);
+  });
+});
+
+describe("Soroban getIntent", () => {
+  function executorWithSimulation(retval: xdr.ScVal) {
+    const signer = Keypair.random();
+    const executor = new LiveSorobanExecutor({
+      rpcUrl: "https://soroban-testnet.stellar.org",
+      networkPassphrase: "Test SDF Network ; September 2015",
+      agentSecret: signer.secret(),
+      escrowContractId: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+      cctpTokenMessengerId: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+      usdcSacId: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+    });
+    const simulateTransaction = vi.fn(async () => ({
+      transactionData: {},
+      result: { retval, auth: [] },
+    }));
+    const fakeServer = {
+      getAccount: vi.fn(async () => new Account(signer.publicKey(), "1")),
+      simulateTransaction,
+    };
+    (executor as unknown as { server: typeof fakeServer }).server = fakeServer;
+    return { executor, simulateTransaction };
+  }
+
+  it("decodes get_intent simulation state", async () => {
+    const retval = xdr.ScVal.scvMap([
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol("state"),
+        val: xdr.ScVal.scvU32(4),
+      }),
+    ]);
+    const { executor, simulateTransaction } = executorWithSimulation(retval);
+
+    await expect(executor.getIntent("0x" + "11".repeat(32))).resolves.toBe("TIMED_OUT");
+    expect(simulateTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns null when get_intent returns void", async () => {
+    const { executor } = executorWithSimulation(xdr.ScVal.scvVoid());
+
+    await expect(executor.getIntent("0x" + "11".repeat(32))).resolves.toBeNull();
   });
 });

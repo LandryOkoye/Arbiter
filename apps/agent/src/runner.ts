@@ -1,4 +1,5 @@
 import { PrismaClient } from "@prisma/client";
+import type { SagaState } from "@arbiter/types";
 import { shouldTriggerTimeoutRefund } from "./executor/gear-b.js";
 import type { LiveBaseSepoliaExecutor, LiveSorobanExecutor } from "./executor/live-clients.js";
 
@@ -9,6 +10,7 @@ import type { LiveBaseSepoliaExecutor, LiveSorobanExecutor } from "./executor/li
 export class AgentRunner {
   private timer?: NodeJS.Timeout;
   private running = false;
+  private tickInFlight = false;
 
   constructor(
     private readonly prisma: PrismaClient,
@@ -26,6 +28,7 @@ export class AgentRunner {
       `[arbiter-agent] Started worker loop (mode=${sorobanMode}, evm=${evmMode}, poll=${this.pollMs}ms)`,
     );
     this.timer = setInterval(() => {
+      if (this.tickInFlight) return;
       void this.tick().catch((err) => {
         console.error("[arbiter-agent] Tick error:", err);
       });
@@ -39,7 +42,18 @@ export class AgentRunner {
   }
 
   async tick() {
-    const now = new Date();
+    if (this.tickInFlight) return;
+    this.tickInFlight = true;
+    try {
+      await this.runTick();
+    } finally {
+      this.tickInFlight = false;
+    }
+  }
+
+  private async runTick() {
+    const nowMs = Date.now();
+    const now = new Date(nowMs);
     const jobs = await this.prisma.railJob.findMany({
       where: { status: "PENDING", runAfter: { lte: now } },
       orderBy: { createdAt: "asc" },
@@ -71,15 +85,17 @@ export class AgentRunner {
       }
     }
 
-    // Timeout guardian: only record states confirmed on-chain. A confirmed timeout
-    // persists TIMED_OUT so the next tick resumes directly at refund.
+    // Timeout guardian: read on-chain state and only record confirmed transitions.
+    // Expired rows are filtered and ordered in the query so stale rows cannot starve them.
     const inflight = await this.prisma.intent.findMany({
       where: {
         state: { in: ["INTENT_CREATED", "AUCTION_OPEN", "LEG_DISPATCHED", "TIMED_OUT"] },
+        stellarTxHash: { not: null },
+        deadlineMs: { lte: BigInt(nowMs) },
       },
+      orderBy: { deadlineMs: "asc" },
       take: 25,
     });
-    const nowMs = Date.now();
     for (const intent of inflight) {
       if (!shouldTriggerTimeoutRefund(Number(intent.deadlineMs), nowMs)) continue;
       try {
@@ -96,33 +112,63 @@ export class AgentRunner {
   ) {
     if (!this.sorobanExecutor || !intent.stellarTxHash) return;
 
-    if (
-      intent.state === "TIMED_OUT" ||
-      intent.state === "INTENT_CREATED" ||
-      intent.state === "AUCTION_OPEN"
-    ) {
-      await this.refundAndRecord(intent.intentId, nowMs, intent.state);
+    const onChainState = await this.sorobanExecutor.getIntent(intent.intentId);
+    if (!onChainState) return;
+
+    if (onChainState !== intent.state) {
+      await this.syncIntentState(intent.intentId, onChainState, nowMs);
+    }
+
+    if (onChainState === "SETTLED" || onChainState === "REFUNDED") return;
+
+    if (onChainState === "TIMED_OUT") {
+      await this.refundAndRecord(intent.intentId, nowMs, onChainState);
       return;
     }
 
-    const timeoutTxHash = await this.sorobanExecutor.timeoutIntent(intent.intentId);
+    if (onChainState === "INTENT_CREATED" || onChainState === "AUCTION_OPEN") {
+      await this.refundAndRecord(intent.intentId, nowMs, onChainState);
+      return;
+    }
+
+    if (onChainState === "LEG_DISPATCHED") {
+      const timeoutTxHash = await this.sorobanExecutor.timeoutIntent(intent.intentId);
+      await this.prisma.intent.update({
+        where: { intentId: intent.intentId },
+        data: { state: "TIMED_OUT", updatedAtMs: BigInt(nowMs) },
+      });
+      await this.prisma.intentEvent.create({
+        data: {
+          intentId: intent.intentId,
+          state: "TIMED_OUT",
+          step: "TIMEOUT_GUARDIAN",
+          txHash: timeoutTxHash,
+          message: `Deadline exceeded — timeout confirmed on-chain (tx=${timeoutTxHash})`,
+          source: "agent",
+          observedMs: BigInt(nowMs),
+        },
+      });
+
+      await this.refundAndRecord(intent.intentId, nowMs, "LEG_DISPATCHED");
+    }
+  }
+
+  private async syncIntentState(intentId: string, state: SagaState, nowMs: number) {
     await this.prisma.intent.update({
-      where: { intentId: intent.intentId },
-      data: { state: "TIMED_OUT", updatedAtMs: BigInt(nowMs) },
+      where: { intentId },
+      data: { state, updatedAtMs: BigInt(nowMs) },
     });
     await this.prisma.intentEvent.create({
       data: {
-        intentId: intent.intentId,
-        state: "TIMED_OUT",
+        intentId,
+        state,
         step: "TIMEOUT_GUARDIAN",
-        txHash: timeoutTxHash,
-        message: `Deadline exceeded — timeout confirmed on-chain (tx=${timeoutTxHash})`,
+        txHash: null,
+        message: `Synced database to on-chain state ${state}`,
         source: "agent",
         observedMs: BigInt(nowMs),
       },
     });
-
-    await this.refundAndRecord(intent.intentId, nowMs, intent.state);
   }
 
   private async refundAndRecord(intentId: string, nowMs: number, viaState: string) {
