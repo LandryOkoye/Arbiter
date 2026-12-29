@@ -1,6 +1,6 @@
 import { Keypair } from "@stellar/stellar-sdk";
 import { createHash } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { verifyStellarMessageSignature } from "./auth/auth.module";
 import { PolicyService } from "./policy/policy.module";
 import { IntentsService } from "./intents/intents.module";
@@ -74,6 +74,22 @@ describe("IntentsService", () => {
     expect(q.messagingRail).toBe("AXELAR_GMP");
     expect(BigInt(q.minOutRaw) < BigInt(q.expectedOutRaw)).toBe(true);
     expect(q.routeHash.startsWith("0x")).toBe(true);
+  });
+
+  it("rejects amountIn7d not divisible by 10 before storing an intent", async () => {
+    const prisma = { $transaction: vi.fn() } as unknown as PrismaService;
+    const service = new IntentsService(prisma, {} as SagaStreamGateway);
+    await expect(
+      service.createIntent({
+        ownerAddress: "GOWNER",
+        destChain: "base-sepolia",
+        destRecipient: "0x000000000000000000000000000000000000dEaD",
+        assetId: "bAAPL",
+        amountIn7d: "2000000001",
+        maxSlippageBps: 50,
+      }),
+    ).rejects.toThrow("amountIn7d must be divisible by 10");
+    expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 
   it("enforces valid Saga transitions", () => {

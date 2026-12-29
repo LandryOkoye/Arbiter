@@ -117,6 +117,9 @@ export class IntentsService {
     if (amountIn7d <= 0n) {
       throw new BadRequestException("amountIn7d must be positive");
     }
+    if (amountIn7d % 10n !== 0n) {
+      throw new BadRequestException("amountIn7d must be divisible by 10");
+    }
     // Indicative benchmark: $200/share reference price, 25 bps fee, CCTP + Axelar GMP ETA.
     const refPrice7d = 200_000_000n;
     const fee7d = (amountIn7d * 25n) / 10_000n;

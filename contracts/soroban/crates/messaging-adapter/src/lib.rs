@@ -22,6 +22,24 @@ pub trait AxelarGatewayInterface {
     ) -> bool;
 }
 
+fn addresses_equal_ignore_ascii_case(a: &String, b: &String) -> bool {
+    let a_bytes: Bytes = a.into();
+    let b_bytes: Bytes = b.into();
+    if a_bytes.len() != b_bytes.len() {
+        return false;
+    }
+    for i in 0..a_bytes.len() {
+        let x = a_bytes.get(i).unwrap_or(0);
+        let y = b_bytes.get(i).unwrap_or(0);
+        let x = if x >= b'A' && x <= b'Z' { x + 32 } else { x };
+        let y = if y >= b'A' && y <= b'Z' { y + 32 } else { y };
+        if x != y {
+            return false;
+        }
+    }
+    true
+}
+
 #[contracttype]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -40,7 +58,7 @@ pub enum MsgDataKey {
     Operator,
     Mode,
     AxelarGateway,
-    AllowedSourceRouter(String), // chain_name -> router_address (lowercase hex string)
+    AllowedSourceRouter(String), // chain_name -> router_address (hex, compared case-insensitively)
     ConsumedProof(BytesN<32>),   // intent_id -> proof payload_hash (replay guard)
     AxelarApproved(BytesN<32>),  // payload_hash -> ApprovalRecord (written ONLY after gateway CPI)
 }
@@ -193,7 +211,7 @@ impl MessagingAdapterContract {
             .persistent()
             .get(&router_key)
             .ok_or(ArbiterError::ChainNotSupported)?;
-        if source_address != expected_router {
+        if !addresses_equal_ignore_ascii_case(&source_address, &expected_router) {
             return Err(ArbiterError::InvalidProof);
         }
 
@@ -226,7 +244,7 @@ impl MessagingAdapterContract {
             .persistent()
             .get(&router_key)
             .ok_or(ArbiterError::ChainNotSupported)?;
-        if source_address != expected_router {
+        if !addresses_equal_ignore_ascii_case(&source_address, &expected_router) {
             return Err(ArbiterError::InvalidProof);
         }
 
@@ -488,6 +506,30 @@ mod tests {
         let decoded = client.verify_and_consume_proof(&payload);
         assert_eq!(decoded, proof);
         assert!(client.try_verify_and_consume_proof(&payload).is_err());
+    }
+
+    #[test]
+    fn test_source_address_allowlist_is_case_insensitive() {
+        let env = Env::default();
+        let (client, _admin, _coordinator, _operator) = setup(&env, AdapterMode::AxelarGmp);
+        let lower = "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd";
+        let checksummed = "0xAbCdEfAbCdEfAbCdEfAbCdEfAbCdEfAbCdEfAbCd";
+        client.set_allowed_router(
+            &String::from_str(&env, "base-sepolia"),
+            &String::from_str(&env, lower),
+        );
+
+        let proof = canonical_proof(&env, "base-sepolia");
+        let payload = encode_fill_proof(&env, &proof).unwrap();
+        let payload_hash: BytesN<32> = env.crypto().keccak256(&payload).into();
+
+        client.execute(
+            &String::from_str(&env, "base-sepolia"),
+            &String::from_str(&env, "valid-msg-1"),
+            &String::from_str(&env, checksummed),
+            &payload,
+        );
+        assert!(client.is_payload_approved(&payload_hash));
     }
 
     #[test]
