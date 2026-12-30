@@ -1,13 +1,22 @@
 import { z } from "zod";
 
 export const MIN_REFUND_GRACE_SEC = 15 * 60;
+export const MAX_REFUND_GRACE_SEC = 7 * 24 * 60 * 60;
 export const DEFAULT_REFUND_GRACE_SEC = 6 * 60 * 60;
+export const MAX_TTL_SEC = 24 * 60 * 60;
 
-export const refundGraceSecSchema = z
-  .coerce.number()
-  .int()
-  .min(MIN_REFUND_GRACE_SEC)
-  .default(DEFAULT_REFUND_GRACE_SEC);
+const blankToUndefined = (value: unknown) =>
+  typeof value === "string" && value.trim() === "" ? undefined : value;
+
+export const refundGraceSecSchema = z.preprocess(
+  blankToUndefined,
+  z.coerce
+    .number()
+    .int()
+    .min(MIN_REFUND_GRACE_SEC)
+    .max(MAX_REFUND_GRACE_SEC)
+    .default(DEFAULT_REFUND_GRACE_SEC),
+);
 
 export function resolveRefundGraceSec(raw: string | undefined): number {
   return refundGraceSecSchema.parse(raw);

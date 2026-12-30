@@ -4,6 +4,7 @@ import {
   CCTP_STELLAR,
   CHAIN_REGISTRY,
   DEFAULT_REFUND_GRACE_SEC,
+  MAX_REFUND_GRACE_SEC,
   PROTOCOL_30,
   loadCommonEnv,
   resolveRefundGraceSec,
@@ -20,20 +21,30 @@ describe("protocol constants & registry", () => {
     expect(CHAIN_REGISTRY["base-sepolia"].chainId).toBe(84532);
   });
 
-  it("parses valid common env with defaults", () => {
+  it("parses valid common env with defaults and treats blank refund grace as unset", () => {
     const env = loadCommonEnv({
       DATABASE_URL: "postgresql://arbiter:pass@localhost:5432/arbiter",
     });
     expect(env.STELLAR_NETWORK).toBe("testnet");
     expect(env.AXELAR_EVM_CHAIN_NAME).toBe("base-sepolia");
     expect(env.REFUND_GRACE_SEC).toBe(DEFAULT_REFUND_GRACE_SEC);
+
+    const blankEnv = loadCommonEnv({
+      DATABASE_URL: "postgresql://arbiter:pass@localhost:5432/arbiter",
+      REFUND_GRACE_SEC: "",
+    });
+    expect(blankEnv.REFUND_GRACE_SEC).toBe(DEFAULT_REFUND_GRACE_SEC);
   });
 
-  it("validates refund grace minimum and default", () => {
+  it("validates refund grace bounds and blank/whitespace as default", () => {
     expect(resolveRefundGraceSec(undefined)).toBe(DEFAULT_REFUND_GRACE_SEC);
+    expect(resolveRefundGraceSec("")).toBe(DEFAULT_REFUND_GRACE_SEC);
+    expect(resolveRefundGraceSec("   ")).toBe(DEFAULT_REFUND_GRACE_SEC);
     expect(resolveRefundGraceSec("21600")).toBe(21_600);
     expect(resolveRefundGraceSec("900")).toBe(900);
+    expect(resolveRefundGraceSec(String(MAX_REFUND_GRACE_SEC))).toBe(MAX_REFUND_GRACE_SEC);
     expect(() => resolveRefundGraceSec("899")).toThrow();
+    expect(() => resolveRefundGraceSec(String(MAX_REFUND_GRACE_SEC + 1))).toThrow();
     expect(() => resolveRefundGraceSec("not-a-number")).toThrow();
   });
 });

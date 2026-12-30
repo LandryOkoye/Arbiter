@@ -112,6 +112,7 @@ model Intent {
   destTxHash        String?
   errorReason       String?
   auctionDeadlineMs BigInt
+  // Provisional API estimates; overwrite from on-chain get_intent after create_intent confirms.
   fillDeadlineMs    BigInt
   refundDeadlineMs  BigInt
   createdAtMs       BigInt

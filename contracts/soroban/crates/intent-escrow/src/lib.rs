@@ -242,7 +242,9 @@ pub struct IntentRefundedSagaEvent {
 pub struct IntentEscrowContract;
 
 const MIN_REFUND_GRACE_SEC: u64 = 15 * 60;
+const MAX_REFUND_GRACE_SEC: u64 = 7 * 24 * 60 * 60;
 const DEFAULT_REFUND_GRACE_SEC: u64 = 6 * 60 * 60;
+const MAX_TTL_SEC: u64 = 24 * 60 * 60;
 
 fn deps(env: &Env) -> Result<DepsConfig, ArbiterError> {
     env.storage()
@@ -311,7 +313,7 @@ impl IntentEscrowContract {
             .ok_or(ArbiterError::NotInitialized)
     }
 
-    /// Admin-configured refund grace in seconds. Minimum 15 minutes; testnet default 6 hours.
+    /// Admin-configured refund grace in seconds. Bounded to 15 minutes..7 days; testnet default 6 hours.
     /// Changing this only affects new intents; stored intent deadlines are immutable.
     pub fn set_refund_grace(env: Env, refund_grace_sec: u64) -> Result<(), ArbiterError> {
         let admin: Address = env
@@ -320,7 +322,7 @@ impl IntentEscrowContract {
             .get(&EscrowDataKey::Admin)
             .ok_or(ArbiterError::NotInitialized)?;
         admin.require_auth();
-        if refund_grace_sec < MIN_REFUND_GRACE_SEC {
+        if !(MIN_REFUND_GRACE_SEC..=MAX_REFUND_GRACE_SEC).contains(&refund_grace_sec) {
             return Err(ArbiterError::InvalidAmount);
         }
         env.storage()
@@ -371,7 +373,13 @@ impl IntentEscrowContract {
         if parity.paused {
             return Err(ArbiterError::Paused);
         }
-        if params.amount_in_7d <= 0 || params.min_out_raw <= 0 || params.ttl_sec == 0 {
+        if params.amount_in_7d <= 0 || params.min_out_raw <= 0 {
+            return Err(ArbiterError::InvalidAmount);
+        }
+        if params.ttl_sec == 0 || params.ttl_sec > MAX_TTL_SEC {
+            return Err(ArbiterError::InvalidAmount);
+        }
+        if params.auction_duration_sec > params.ttl_sec {
             return Err(ArbiterError::InvalidAmount);
         }
         if params.amount_in_7d % 10 != 0 {
@@ -1153,7 +1161,7 @@ mod tests {
         let f = setup();
         let mut params = make_params(&f.env, &f.owner, 13, 1_000_000_000);
         params.ttl_sec = 100;
-        params.auction_duration_sec = 300;
+        params.auction_duration_sec = 30;
         let id = params.intent_id.clone();
         f.escrow.create_intent(&params);
         f.escrow.open_auction(&id);
@@ -1309,7 +1317,7 @@ mod tests {
         let f = setup();
         assert_eq!(f.escrow.get_refund_grace(), DEFAULT_REFUND_GRACE_SEC);
 
-        let params = make_params(&f.env, &f.owner, 24, 2_500_000_000);
+        let params = make_params(&f.env, &f.owner, 24, 1_000_000_000);
         let id = params.intent_id.clone();
         f.escrow.create_intent(&params);
         let st = f.escrow.get_intent(&id).unwrap();
@@ -1329,10 +1337,65 @@ mod tests {
             10_300 + DEFAULT_REFUND_GRACE_SEC
         );
 
-        let params2 = make_params(&f.env, &f.owner, 25, 2_500_000_000);
+        let params2 = make_params(&f.env, &f.owner, 25, 1_000_000_000);
         let id2 = params2.intent_id.clone();
         f.escrow.create_intent(&params2);
         assert_eq!(f.escrow.get_intent(&id2).unwrap().refund_deadline_sec, 10_300 + 900);
+
+        f.escrow.set_refund_grace(&MAX_REFUND_GRACE_SEC);
+        assert_eq!(f.escrow.get_refund_grace(), MAX_REFUND_GRACE_SEC);
+        assert!(f
+            .escrow
+            .try_set_refund_grace(&(MAX_REFUND_GRACE_SEC + 1))
+            .is_err());
+        assert_eq!(f.escrow.get_refund_grace(), MAX_REFUND_GRACE_SEC);
+
+        let params3 = make_params(&f.env, &f.owner, 34, 1_000_000_000);
+        let id3 = params3.intent_id.clone();
+        f.escrow.create_intent(&params3);
+        assert_eq!(
+            f.escrow.get_intent(&id3).unwrap().refund_deadline_sec,
+            10_300 + MAX_REFUND_GRACE_SEC
+        );
+    }
+
+    #[test]
+    fn test_create_intent_bounds_ttl_and_auction_duration() {
+        let f = setup();
+
+        let mut zero_ttl = make_params(&f.env, &f.owner, 35, 1_000_000_000);
+        zero_ttl.ttl_sec = 0;
+        assert!(f.escrow.try_create_intent(&zero_ttl).is_err());
+
+        let mut max_ttl_plus_one = make_params(&f.env, &f.owner, 36, 1_000_000_000);
+        max_ttl_plus_one.ttl_sec = MAX_TTL_SEC + 1;
+        max_ttl_plus_one.auction_duration_sec = 30;
+        assert!(f.escrow.try_create_intent(&max_ttl_plus_one).is_err());
+
+        let mut auction_over_ttl = make_params(&f.env, &f.owner, 37, 1_000_000_000);
+        auction_over_ttl.ttl_sec = 100;
+        auction_over_ttl.auction_duration_sec = 101;
+        assert!(f.escrow.try_create_intent(&auction_over_ttl).is_err());
+
+        let mut max_ttl = make_params(&f.env, &f.owner, 38, 1_000_000_000);
+        max_ttl.ttl_sec = MAX_TTL_SEC;
+        max_ttl.auction_duration_sec = MAX_TTL_SEC;
+        let max_id = max_ttl.intent_id.clone();
+        f.escrow.create_intent(&max_ttl);
+        let state = f.escrow.get_intent(&max_id).unwrap();
+        assert_eq!(state.fill_deadline_sec, 10_000 + MAX_TTL_SEC);
+        assert_eq!(state.auction_deadline_sec, 10_000 + MAX_TTL_SEC);
+
+        let mut auction_equals_ttl = make_params(&f.env, &f.owner, 39, 1_000_000_000);
+        auction_equals_ttl.ttl_sec = 100;
+        auction_equals_ttl.auction_duration_sec = 100;
+        let equal_id = auction_equals_ttl.intent_id.clone();
+        f.escrow.create_intent(&auction_equals_ttl);
+        assert_eq!(f.escrow.get_intent(&equal_id).unwrap().fill_deadline_sec, 10_100);
+        assert_eq!(
+            f.escrow.get_intent(&equal_id).unwrap().auction_deadline_sec,
+            10_100
+        );
     }
 
     #[test]
@@ -1463,12 +1526,12 @@ mod tests {
         let f = setup();
         let mut params = make_params(&f.env, &f.owner, 32, 1_000_000_000);
         params.ttl_sec = 300;
-        params.auction_duration_sec = 600;
+        params.auction_duration_sec = 300;
         let id = params.intent_id.clone();
         f.escrow.create_intent(&params);
         f.escrow.open_auction(&id);
 
-        // At fill_deadline, while the auction window is still open, dispatch succeeds.
+        // At fill_deadline (also the auction deadline boundary), dispatch succeeds.
         f.env.ledger().set_timestamp(10_300);
         assert!(f.escrow
             .try_select_solver_and_dispatch(
@@ -1486,7 +1549,7 @@ mod tests {
         f.escrow.create_intent(&params2);
         f.escrow.open_auction(&id2);
 
-        // One second after fill_deadline, while the auction window is still open, dispatch fails.
+        // One second after fill_deadline, dispatch fails.
         f.env.ledger().set_timestamp(10_301);
         assert!(f.escrow.try_dispatch_direct_route(&id2).is_err());
         assert_eq!(f.escrow.get_intent(&id2).unwrap().state, SagaState::AuctionOpen);
