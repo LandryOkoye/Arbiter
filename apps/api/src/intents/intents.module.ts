@@ -36,7 +36,9 @@ import {
   normalize7ToDecimals,
   resolveRefundGraceSec,
 } from "@arbiter/config";
-import { createSignedNavSnapshot } from "../oracle/nav-oracle";
+import { createSignedNavSnapshot, getNavOraclePublicKeyHex, verifySignedNavSnapshot } from "../oracle/nav-oracle";
+import { NavFeedService } from "../oracle/nav-feed";
+import type { SignedNavSnapshot } from "@arbiter/types";
 import { AuthModule } from "../auth/auth.module";
 import { AuthService } from "../auth/auth.module";
 import { verifyStellarMessageSignature } from "../auth/auth.module";
@@ -287,6 +289,7 @@ export class IntentsService {
     readonly auth: AuthService,
     private readonly policy: PolicyService,
     @Optional() private readonly soroban?: SorobanTxService,
+    @Optional() private readonly navFeed?: NavFeedService,
   ) {}
 
   private async authenticatedCaller(accessToken?: string): Promise<string> {
@@ -352,13 +355,17 @@ export class IntentsService {
     const auctionDurationSec = dto.auctionDurationSec ?? DEFAULT_AUCTION_DURATION_SEC;
     this.validateTiming(ttlSec, auctionDurationSec);
 
-    const quote = this.computeBenchmarkQuote({
-      owner: dto.ownerAddress,
-      assetId: dto.assetId,
-      destChain: dto.destChain,
-      amountIn7d: dto.amountIn7d,
-      maxSlippageBps: dto.maxSlippageBps,
-    });
+    const navSnapshot = await this.resolveNavSnapshot(dto.assetId);
+    const quote = this.computeBenchmarkQuote(
+      {
+        owner: dto.ownerAddress,
+        assetId: dto.assetId,
+        destChain: dto.destChain,
+        amountIn7d: dto.amountIn7d,
+        maxSlippageBps: dto.maxSlippageBps,
+      },
+      navSnapshot,
+    );
     let destRecipientBytes32: string;
     try {
       destRecipientBytes32 = evmAddressToBytes32(dto.destRecipient);
@@ -463,7 +470,19 @@ export class IntentsService {
     };
   }
 
-  computeBenchmarkQuote(dto: QuoteBenchmarkDto) {
+  private async resolveNavSnapshot(assetId: string): Promise<SignedNavSnapshot | undefined> {
+    if (!this.navFeed) return undefined;
+    const asset = getAssetConfig(assetId);
+    if (!asset || asset.isPermissioned) return undefined;
+    return this.navFeed.getSignedSnapshot(asset);
+  }
+
+  async computeBenchmarkQuoteAsync(dto: QuoteBenchmarkDto) {
+    const navSnapshot = await this.resolveNavSnapshot(dto.assetId);
+    return this.computeBenchmarkQuote(dto, navSnapshot);
+  }
+
+  computeBenchmarkQuote(dto: QuoteBenchmarkDto, preFetchedNav?: SignedNavSnapshot) {
     const amountIn7d = BigInt(dto.amountIn7d);
     if (amountIn7d <= 0n) {
       throw new BadRequestException("amountIn7d must be positive");
@@ -480,7 +499,7 @@ export class IntentsService {
         `Permissioned asset ${dto.assetId} is not supported in M1`,
       );
     }
-    const navSnapshot = createSignedNavSnapshot(asset);
+    const navSnapshot = preFetchedNav ?? createSignedNavSnapshot(asset);
     const refPrice7d = BigInt(navSnapshot.referencePrice7d);
     const feeAllowanceBps = 25n;
     const fee7d = (amountIn7d * feeAllowanceBps) / 10_000n;
@@ -558,13 +577,17 @@ export class IntentsService {
     const hitlThreshold = policy ? BigInt(policy.hitlThreshold7d) : 0n;
     const amount = BigInt(dto.amountIn7d);
 
-    const quote = this.computeBenchmarkQuote({
-      owner: dto.ownerAddress,
-      assetId: dto.assetId,
-      destChain: dto.destChain,
-      amountIn7d: dto.amountIn7d,
-      maxSlippageBps: dto.maxSlippageBps,
-    });
+    const navSnapshot = await this.resolveNavSnapshot(dto.assetId);
+    const quote = this.computeBenchmarkQuote(
+      {
+        owner: dto.ownerAddress,
+        assetId: dto.assetId,
+        destChain: dto.destChain,
+        amountIn7d: dto.amountIn7d,
+        maxSlippageBps: dto.maxSlippageBps,
+      },
+      navSnapshot,
+    );
     let destRecipientBytes32: string;
     try {
       destRecipientBytes32 = evmAddressToBytes32(dto.destRecipient);
@@ -854,7 +877,19 @@ export class IntentsService {
     if (!asset || asset.isPermissioned) {
       throw new BadRequestException(`Unsupported asset for M1 create_intent: ${intent.assetId}`);
     }
-    const navSnapshot = createSignedNavSnapshot(asset);
+    const storedNav = (
+      intent.benchmarkRoute as { navSnapshot?: SignedNavSnapshot } | null | undefined
+    )?.navSnapshot;
+    const reuseStoredNav =
+      storedNav &&
+      storedNav.referencePrice7d === intent.benchmarkPrice7d &&
+      verifySignedNavSnapshot(storedNav, {
+        expectedOraclePublicKeyHex: getNavOraclePublicKeyHex(),
+        maxAgeMs: 240_000,
+      });
+    const navSnapshot = reuseStoredNav
+      ? storedNav
+      : (await this.resolveNavSnapshot(intent.assetId)) ?? createSignedNavSnapshot(asset);
     if (navSnapshot.referencePrice7d !== intent.benchmarkPrice7d) {
       throw new BadRequestException(
         "Asset reference price changed since intent creation; request fresh server terms",
@@ -986,12 +1021,12 @@ export class IntentsController {
 
   @Post("quotes/benchmark")
   quote(@Body() dto: QuoteBenchmarkDto) {
-    return this.intents.computeBenchmarkQuote(dto);
+    return this.intents.computeBenchmarkQuoteAsync(dto);
   }
 
   @Post("intents/preview")
   preview(@Body() dto: QuoteBenchmarkDto) {
-    return this.intents.computeBenchmarkQuote(dto);
+    return this.intents.computeBenchmarkQuoteAsync(dto);
   }
 
   @Post("intents/terms")

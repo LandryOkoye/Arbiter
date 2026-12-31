@@ -5,6 +5,7 @@ import {
   Headers,
   Injectable,
   Module,
+  Optional,
   Param,
   Post,
   UnauthorizedException,
@@ -21,6 +22,8 @@ import {
   getNavOraclePublicKeyHex,
   verifySignedNavSnapshot,
 } from "../oracle/nav-oracle";
+import { NavFeedService } from "../oracle/nav-feed";
+import type { SignedNavSnapshot } from "@arbiter/types";
 
 enum ComplianceModeDto {
   PERMISSIONLESS = "PERMISSIONLESS",
@@ -141,6 +144,7 @@ export class PolicyService {
     private readonly prisma: PrismaService,
     private readonly soroban: SorobanTxService,
     private readonly auth: AuthService,
+    @Optional() private readonly navFeed?: NavFeedService,
   ) {}
 
   private async authenticatedCaller(accessToken?: string): Promise<string> {
@@ -220,17 +224,18 @@ export class PolicyService {
       complianceMode: string;
     },
     dto: PolicyCheckDto,
+    preFetchedNav?: SignedNavSnapshot,
   ) {
     const violations: string[] = [];
     const amount = BigInt(dto.amountIn7d);
     const asset = getAssetConfig(dto.assetId);
-    let signedNav: ReturnType<typeof createSignedNavSnapshot> | null = null;
+    let signedNav: SignedNavSnapshot | null = null;
     if (!asset) {
       violations.push(`Unsupported asset "${dto.assetId}"`);
     } else if (asset.isPermissioned) {
       violations.push(`Asset "${dto.assetId}" is permissioned and unsupported in M1`);
     } else {
-      signedNav = createSignedNavSnapshot(asset);
+      signedNav = preFetchedNav ?? createSignedNavSnapshot(asset);
       const validNav = verifySignedNavSnapshot(signedNav, {
         expectedOraclePublicKeyHex: getNavOraclePublicKeyHex(),
         maxAgeMs: 300_000,
@@ -280,6 +285,7 @@ export class PolicyService {
       requiresHitl,
       violations,
       checkedAtMs: Date.now(),
+      ...(signedNav ? { navSnapshot: signedNav } : {}),
     };
   }
 
@@ -316,7 +322,12 @@ export class PolicyService {
         checkedAtMs: Date.now(),
       };
     }
-    return this.evaluateAgainstPolicy(policy, dto);
+    const asset = getAssetConfig(dto.assetId);
+    const preFetchedNav =
+      asset && !asset.isPermissioned && this.navFeed
+        ? await this.navFeed.getSignedSnapshot(asset)
+        : undefined;
+    return this.evaluateAgainstPolicy(policy, dto, preFetchedNav);
   }
 }
 

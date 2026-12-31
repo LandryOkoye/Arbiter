@@ -1,5 +1,14 @@
 import type { DestChainKey } from "@arbiter/types";
 
+export interface AssetOracleFeeds {
+  /** Underlying equity/ETF Yahoo Finance ticker used as reference NAV. */
+  yahooSymbol?: string;
+  /** DefiLlama `chain:address` coin identifier used for tokenized spot price. */
+  llamaCoinId?: string;
+  /** CoinGecko coin ID used as secondary tokenized spot price source. */
+  coingeckoId?: string;
+}
+
 export interface AssetConfig {
   assetId: string;
   issuer: string;
@@ -10,6 +19,8 @@ export interface AssetConfig {
   decimals: number;
   /** M1 rejects permissioned assets until SEP-8 / AUTH_REQUIRED is implemented. */
   isPermissioned: boolean;
+  /** Optional live external price feeds used when `NAV_ORACLE_FEED_MODE=live`. */
+  oracleFeeds?: AssetOracleFeeds;
 }
 
 export const ASSET_REGISTRY: Record<string, AssetConfig> = {
@@ -20,6 +31,10 @@ export const ASSET_REGISTRY: Record<string, AssetConfig> = {
     referencePrice7d: 2_000_000_000n,
     decimals: 18,
     isPermissioned: false,
+    oracleFeeds: {
+      yahooSymbol: "AAPL",
+      coingeckoId: "apple-xstock",
+    },
   },
   bCSPX: {
     assetId: "bCSPX",
@@ -28,6 +43,11 @@ export const ASSET_REGISTRY: Record<string, AssetConfig> = {
     referencePrice7d: 5_800_000_000n,
     decimals: 18,
     isPermissioned: false,
+    oracleFeeds: {
+      yahooSymbol: "CSPX.L",
+      llamaCoinId: "ethereum:0x1e2c4fb7ede391d116e6b41cd0608260e8801d59",
+      coingeckoId: "backed-cspx-core-s-p-500",
+    },
   },
   USDY: {
     assetId: "USDY",
@@ -36,6 +56,10 @@ export const ASSET_REGISTRY: Record<string, AssetConfig> = {
     referencePrice7d: 10_700_000n,
     decimals: 18,
     isPermissioned: true,
+    oracleFeeds: {
+      llamaCoinId: "ethereum:0x96f6ef951840721adbf46ac996b59e0235cb985c",
+      coingeckoId: "ondo-us-dollar-yield",
+    },
   },
 };
 
