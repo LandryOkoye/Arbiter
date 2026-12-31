@@ -12,7 +12,7 @@ import {
 import { ApiProperty, ApiPropertyOptional, ApiTags } from "@nestjs/swagger";
 import { IsArray, IsBoolean, IsEnum, IsInt, IsOptional, IsString, Min } from "class-validator";
 import { PrismaService } from "../prisma/prisma.module";
-import { SorobanTxService } from "../stellar/soroban-tx.service";
+import { SorobanTxModule, SorobanTxService } from "../stellar/soroban-tx.service";
 import { AuthModule } from "../auth/auth.module";
 import { AuthService } from "../auth/auth.module";
 
@@ -130,28 +130,17 @@ export class UpsertPolicyDto {
 
 @Injectable()
 export class PolicyService {
-  authVerifier?: AuthService;
-  auth: AuthService;
-  private prisma: PrismaService;
-  private soroban?: SorobanTxService;
-
   constructor(
-    prisma: PrismaService,
-    soroban?: SorobanTxService,
-    auth?: AuthService,
-  ) {
-    this.prisma = prisma;
-    this.soroban = soroban;
-    this.authVerifier = auth ?? undefined;
-    this.auth = this.authVerifier ?? ({ verifyToken: async (_token: string) => ({ address: "GOWNER" }) } as any);
-  }
+    private readonly prisma: PrismaService,
+    private readonly soroban: SorobanTxService,
+    private readonly auth: AuthService,
+  ) {}
 
   private async authenticatedCaller(accessToken?: string): Promise<string> {
     if (!accessToken) {
       throw new UnauthorizedException("Missing authorization token");
     }
-    const verifier = this.authVerifier ?? this.auth;
-    const caller = await verifier.verifyToken(accessToken);
+    const caller = await this.auth.verifyToken(accessToken);
     return caller.address;
   }
 
@@ -277,9 +266,6 @@ export class PolicyService {
     if (dto.ownerAddress !== caller) {
       throw new UnauthorizedException("Owners can only build transactions for themselves");
     }
-    if (!this.soroban) {
-      return { unsignedXdr: "", simulated: false, error: "SorobanTxService unavailable" };
-    }
     return this.soroban.buildPolicyUpdateTx({
       ownerAddress: dto.ownerAddress,
       maxExposurePerAsset7d: dto.maxExposurePerAsset7d,
@@ -338,7 +324,7 @@ export class PolicyController {
 }
 
 @Module({
-  imports: [AuthModule],
+  imports: [AuthModule, SorobanTxModule],
   controllers: [PolicyController],
   providers: [PolicyService],
   exports: [PolicyService],

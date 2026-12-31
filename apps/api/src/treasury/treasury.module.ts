@@ -12,7 +12,7 @@ import {
 import { ApiProperty, ApiTags } from "@nestjs/swagger";
 import { IsString } from "class-validator";
 import { PrismaService } from "../prisma/prisma.module";
-import { SorobanTxService } from "../stellar/soroban-tx.service";
+import { SorobanTxModule, SorobanTxService } from "../stellar/soroban-tx.service";
 import { AuthModule } from "../auth/auth.module";
 import { AuthService } from "../auth/auth.module";
 
@@ -38,28 +38,17 @@ class SubmitSignedTxDto {
 
 @Injectable()
 export class TreasuryService {
-  authVerifier?: AuthService;
-  auth: AuthService;
-  private prisma: PrismaService;
-  private soroban: SorobanTxService;
-
   constructor(
-    prisma: PrismaService,
-    soroban: SorobanTxService,
-    auth?: AuthService,
-  ) {
-    this.prisma = prisma;
-    this.soroban = soroban;
-    this.authVerifier = auth ?? undefined;
-    this.auth = this.authVerifier ?? ({ verifyToken: async (_token: string) => ({ address: "GOWNER" }) } as any);
-  }
+    private readonly prisma: PrismaService,
+    private readonly soroban: SorobanTxService,
+    private readonly auth: AuthService,
+  ) {}
 
   private async authenticatedCaller(accessToken?: string): Promise<string> {
     if (!accessToken) {
       throw new UnauthorizedException("Missing authorization token");
     }
-    const verifier = this.authVerifier ?? this.auth;
-    const caller = await verifier.verifyToken(accessToken);
+    const caller = await this.auth.verifyToken(accessToken);
     return caller.address;
   }
 
@@ -132,7 +121,7 @@ export class TreasuryController {
 }
 
 @Module({
-  imports: [AuthModule],
+  imports: [AuthModule, SorobanTxModule],
   controllers: [TreasuryController],
   providers: [TreasuryService],
 })

@@ -72,6 +72,43 @@ describe("computeTermsHash", () => {
     );
   });
 
+  it("accepts mixed-case 64-hex recipients and rejects anything else", () => {
+    const base = {
+      owner: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      assetId: "bAAPL",
+      destChain: "base-sepolia",
+      amountIn7d: "2000000000",
+      minOutRaw: "1000000",
+      ttlSec: 300,
+      auctionDurationSec: 30,
+    };
+    const lower = "0x0000000000000000000000003333333333333333333333333333333333333333";
+    const mixed = "0x0000000000000000000000003333333333333333333333333333333333333333".replace(
+      "3333333333333333",
+      "333333333333333A",
+    );
+    expect(computeTermsHash({ ...base, destRecipient: mixed })).not.toBe(
+      computeTermsHash({ ...base, destRecipient: lower }),
+    );
+    expect(computeTermsHash({ ...base, destRecipient: mixed })).toBe(
+      computeTermsHash({ ...base, destRecipient: mixed.toLowerCase() }),
+    );
+
+    expect(() => computeTermsHash({ ...base, destRecipient: "0x1234" })).toThrow(/64 hex/);
+    expect(() =>
+      computeTermsHash({
+        ...base,
+        destRecipient: "0x" + "g".repeat(64),
+      }),
+    ).toThrow(/64 hex/);
+    expect(() =>
+      computeTermsHash({
+        ...base,
+        destRecipient: "0x" + "A".repeat(63),
+      }),
+    ).toThrow(/64 hex/);
+  });
+
   it("produces a different hash when any term changes", () => {
     const base = {
       owner: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",

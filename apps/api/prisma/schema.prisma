@@ -148,6 +148,7 @@ model IntentEvent {
 model Solver {
   id           String      @id @default(cuid())
   label        String      @unique
+  ownerAddress String      @unique
   payoutAddr   String
   evmAddr      String
   active       Boolean     @default(true)
@@ -195,12 +196,15 @@ model HitlTermsApproval {
   id           String   @id @default(cuid())
   termsHash    String
   ownerAddress String
-  signature    String
+  nonce        String   @unique
+  signature    String?
+  expiresAtMs  BigInt
   used         Boolean  @default(false)
-  approvedAtMs BigInt
+  approvedAtMs BigInt?
   usedAtMs     BigInt?
+  createdAt    DateTime @default(now())
 
-  @@unique([termsHash, ownerAddress])
+  @@index([termsHash, ownerAddress, used])
 }
 
 model CorporateAction {

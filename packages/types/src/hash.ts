@@ -49,7 +49,14 @@ export function computeTermsHash(input: HashInput): string {
   const recipient = input.destRecipient.startsWith("0x")
     ? input.destRecipient.slice(2)
     : input.destRecipient;
-  parts.push(new Uint8Array([...recipient.match(/[0-9a-f]{2}/g)!].map((h) => parseInt(h, 16))));
+  if (!/^[0-9a-fA-F]{64}$/.test(recipient)) {
+    throw new Error("destRecipient must be exactly 64 hex characters (optional 0x prefix)");
+  }
+  const recipientBytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) {
+    recipientBytes[i] = parseInt(recipient.slice(i * 2, i * 2 + 2), 16);
+  }
+  parts.push(recipientBytes);
   parts.push(toBytesBE(BigInt(input.amountIn7d), 16));
   parts.push(toBytesBE(BigInt(input.minOutRaw), 16));
   parts.push(toBytesBE(BigInt(input.ttlSec), 8));

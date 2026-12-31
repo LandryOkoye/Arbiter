@@ -33,7 +33,7 @@ import { MAX_TTL_SEC, resolveRefundGraceSec } from "@arbiter/config";
 import { AuthModule } from "../auth/auth.module";
 import { AuthService } from "../auth/auth.module";
 import { verifyStellarMessageSignature } from "../auth/auth.module";
-import { PolicyService } from "../policy/policy.module";
+import { PolicyModule, PolicyService } from "../policy/policy.module";
 
 const VALID_TRANSITIONS: Record<string, string[]> = {
   INTENT_CREATED: ["AUCTION_OPEN", "TIMED_OUT", "REFUNDED"],
@@ -69,6 +69,22 @@ class QuoteBenchmarkDto {
 
 const DEFAULT_AUCTION_DURATION_SEC = 30;
 const DEFAULT_TTL_SEC = 300;
+const TERMS_NONCE_TTL_MS = 5 * 60 * 1000;
+
+export function buildHitlSigningMessage(params: {
+  ownerAddress: string;
+  termsHash: string;
+  nonce: string;
+  expiresAtMs: number;
+}): string {
+  return [
+    "Arbiter HITL Approval",
+    `Owner: ${params.ownerAddress}`,
+    `Terms Hash: ${params.termsHash}`,
+    `Nonce: ${params.nonce}`,
+    `Expires At: ${params.expiresAtMs}`,
+  ].join("\n");
+}
 
 @ValidatorConstraint({ name: "auctionDurationWithinTtl", async: false })
 class AuctionDurationWithinTtlConstraint implements ValidatorConstraintInterface {
@@ -135,11 +151,48 @@ export class CreateIntentDto {
 
 }
 
-class HitlApproveDto {
+export class IntentTermsDto {
   @ApiProperty()
   @IsString()
-  intentId?: string;
+  ownerAddress!: string;
 
+  @ApiProperty({ example: "base-sepolia" })
+  @IsString()
+  destChain!: string;
+
+  @ApiProperty({ example: "0x000000000000000000000000000000000000dEaD" })
+  @IsString()
+  destRecipient!: string;
+
+  @ApiProperty({ example: "bAAPL" })
+  @IsString()
+  assetId!: string;
+
+  @ApiProperty({ example: "2000000000" })
+  @IsString()
+  amountIn7d!: string;
+
+  @ApiProperty({ example: 50 })
+  @IsInt()
+  maxSlippageBps!: number;
+
+  @ApiPropertyOptional({ example: 30 })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(MAX_TTL_SEC)
+  @Validate(AuctionDurationWithinTtlConstraint)
+  auctionDurationSec?: number;
+
+  @ApiPropertyOptional({ example: 300 })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(MAX_TTL_SEC)
+  ttlSec?: number;
+}
+
+class HitlApproveDto {
   @ApiProperty()
   @IsString()
   ownerAddress!: string;
@@ -152,36 +205,148 @@ class HitlApproveDto {
   @ApiProperty({ example: "0x" + "00".repeat(32) })
   @IsString()
   termsHash!: string;
+
+  @ApiProperty({ description: "Server-issued nonce from the terms endpoint" })
+  @IsString()
+  nonce!: string;
 }
 
 @Injectable()
 export class IntentsService {
-  authVerifier?: AuthService;
-  auth: AuthService;
-  private prisma: PrismaService;
-  private stream: SagaStreamGateway;
-  private policy: PolicyService;
-
   constructor(
-    prisma: PrismaService,
-    stream: SagaStreamGateway,
-    auth: AuthService,
-    policy: PolicyService,
-  ) {
-    this.prisma = prisma;
-    this.stream = stream;
-    this.auth = auth;
-    this.authVerifier = auth;
-    this.policy = policy;
-  }
+    private readonly prisma: PrismaService,
+    private readonly stream: SagaStreamGateway,
+    readonly auth: AuthService,
+    private readonly policy: PolicyService,
+  ) {}
 
   private async authenticatedCaller(accessToken?: string): Promise<string> {
     if (!accessToken) {
       throw new UnauthorizedException("Missing authorization token");
     }
-    const verifier = this.authVerifier ?? this.auth;
-    const caller = await verifier.verifyToken(accessToken);
+    const caller = await this.auth.verifyToken(accessToken);
     return caller.address;
+  }
+
+  private validateTiming(ttlSec: number, auctionDurationSec: number) {
+    if (!Number.isInteger(ttlSec) || ttlSec < 1 || ttlSec > MAX_TTL_SEC) {
+      throw new BadRequestException(`ttlSec must be an integer between 1 and ${MAX_TTL_SEC}`);
+    }
+    if (
+      !Number.isInteger(auctionDurationSec) ||
+      auctionDurationSec < 0 ||
+      auctionDurationSec > ttlSec
+    ) {
+      throw new BadRequestException(
+        "auctionDurationSec must be an integer between 0 and ttlSec",
+      );
+    }
+  }
+
+  private computeTerms(input: {
+    ownerAddress: string;
+    assetId: string;
+    destChain: string;
+    destRecipientBytes32: string;
+    amountIn7d: string;
+    minOutRaw: string;
+    ttlSec: number;
+    auctionDurationSec: number;
+  }) {
+    return computeTermsHash({
+      owner: input.ownerAddress,
+      assetId: input.assetId,
+      destChain: input.destChain,
+      destRecipient: input.destRecipientBytes32,
+      amountIn7d: input.amountIn7d,
+      minOutRaw: input.minOutRaw,
+      ttlSec: input.ttlSec,
+      auctionDurationSec: input.auctionDurationSec,
+    });
+  }
+
+  async buildTerms(accessToken: string | undefined, dto: IntentTermsDto) {
+    const caller = await this.authenticatedCaller(accessToken);
+    if (dto.ownerAddress !== caller) {
+      throw new UnauthorizedException("Owners can only request terms for themselves");
+    }
+    const ttlSec = dto.ttlSec ?? DEFAULT_TTL_SEC;
+    const auctionDurationSec = dto.auctionDurationSec ?? DEFAULT_AUCTION_DURATION_SEC;
+    this.validateTiming(ttlSec, auctionDurationSec);
+
+    const quote = this.computeBenchmarkQuote({
+      owner: dto.ownerAddress,
+      assetId: dto.assetId,
+      destChain: dto.destChain,
+      amountIn7d: dto.amountIn7d,
+      maxSlippageBps: dto.maxSlippageBps,
+    });
+    let destRecipientBytes32: string;
+    try {
+      destRecipientBytes32 = evmAddressToBytes32(dto.destRecipient);
+    } catch {
+      throw new BadRequestException("destRecipient must be a valid EVM address");
+    }
+    const termsHash = this.computeTerms({
+      ownerAddress: dto.ownerAddress,
+      assetId: dto.assetId,
+      destChain: dto.destChain,
+      destRecipientBytes32,
+      amountIn7d: dto.amountIn7d,
+      minOutRaw: quote.minOutRaw,
+      ttlSec,
+      auctionDurationSec,
+    });
+    const policy = await this.policy.getPolicy(dto.ownerAddress);
+    const hitlThreshold = policy ? BigInt(policy.hitlThreshold7d) : 0n;
+    const requiresHitl = hitlThreshold > 0n && BigInt(dto.amountIn7d) >= hitlThreshold;
+
+    const terms = {
+      ownerAddress: dto.ownerAddress,
+      assetId: dto.assetId,
+      destChain: dto.destChain,
+      destRecipient: destRecipientBytes32,
+      amountIn7d: dto.amountIn7d,
+      minOutRaw: quote.minOutRaw,
+      ttlSec,
+      auctionDurationSec,
+    };
+    if (!requiresHitl) {
+      return {
+        terms,
+        termsHash,
+        minOutRaw: quote.minOutRaw,
+        requiresHitl,
+        nonce: null,
+        expiresAtMs: null,
+        signingMessage: null,
+      };
+    }
+
+    const nonce = randomBytes(16).toString("hex");
+    const expiresAtMs = Date.now() + TERMS_NONCE_TTL_MS;
+    await this.prisma.hitlTermsApproval.create({
+      data: {
+        termsHash,
+        ownerAddress: dto.ownerAddress,
+        nonce,
+        expiresAtMs: BigInt(expiresAtMs),
+      },
+    });
+    return {
+      terms,
+      termsHash,
+      minOutRaw: quote.minOutRaw,
+      requiresHitl,
+      nonce,
+      expiresAtMs,
+      signingMessage: buildHitlSigningMessage({
+        ownerAddress: dto.ownerAddress,
+        termsHash,
+        nonce,
+        expiresAtMs,
+      }),
+    };
   }
 
   computeBenchmarkQuote(dto: QuoteBenchmarkDto) {
@@ -251,18 +416,7 @@ export class IntentsService {
 
     const ttlSec = dto.ttlSec ?? DEFAULT_TTL_SEC;
     const auctionDurationSec = dto.auctionDurationSec ?? DEFAULT_AUCTION_DURATION_SEC;
-    if (!Number.isInteger(ttlSec) || ttlSec < 1 || ttlSec > MAX_TTL_SEC) {
-      throw new BadRequestException(`ttlSec must be an integer between 1 and ${MAX_TTL_SEC}`);
-    }
-    if (
-      !Number.isInteger(auctionDurationSec) ||
-      auctionDurationSec < 0 ||
-      auctionDurationSec > ttlSec
-    ) {
-      throw new BadRequestException(
-        "auctionDurationSec must be an integer between 0 and ttlSec",
-      );
-    }
+    this.validateTiming(ttlSec, auctionDurationSec);
 
     const policy = await this.policy.getPolicy(dto.ownerAddress);
     const hitlThreshold = policy ? BigInt(policy.hitlThreshold7d) : 0n;
@@ -324,7 +478,7 @@ export class IntentsService {
       });
       await tx.railJob.create({
         data: {
-          idempotencyKey: "${intentId}:open_auction",
+          idempotencyKey: `${intentId}:open_auction`,
           intentId,
           step: "OPEN_AUCTION",
           payload: { intentId, destChain: dto.destChain, routeHash: quote.routeHash },
@@ -334,20 +488,34 @@ export class IntentsService {
     };
 
     if (hitlThreshold > 0n && amount >= hitlThreshold) {
-      const termsHash = computeTermsHash({
-        owner: dto.ownerAddress,
+      const termsHash = this.computeTerms({
+        ownerAddress: dto.ownerAddress,
         assetId: dto.assetId,
         destChain: dto.destChain,
-        destRecipient: destRecipientBytes32,
+        destRecipientBytes32,
         amountIn7d: dto.amountIn7d,
         minOutRaw: quote.minOutRaw,
         ttlSec,
         auctionDurationSec,
       });
       return this.prisma.$transaction(async (tx) => {
+        const nowMs = BigInt(Date.now());
+        const approval = await tx.hitlTermsApproval.findFirst({
+          where: {
+            termsHash,
+            ownerAddress: dto.ownerAddress,
+            used: false,
+            signature: { not: null },
+            expiresAtMs: { gt: nowMs },
+          },
+          orderBy: { approvedAtMs: "desc" },
+        });
+        if (!approval) {
+          throw new BadRequestException("Invalid or already used HITL approval");
+        }
         const updated = await tx.hitlTermsApproval.updateMany({
-          where: { termsHash, ownerAddress: dto.ownerAddress, used: false },
-          data: { used: true, usedAtMs: BigInt(Date.now()) },
+          where: { id: approval.id, used: false },
+          data: { used: true, usedAtMs: nowMs },
         });
         if (updated.count === 0) {
           throw new BadRequestException("Invalid or already used HITL approval");
@@ -377,38 +545,60 @@ export class IntentsService {
     return intent;
   }
 
-  async approveHitl(intentId: string, accessToken: string | undefined, dto: HitlApproveDto) {
+  async approveHitl(accessToken: string | undefined, dto: HitlApproveDto) {
     const caller = await this.authenticatedCaller(accessToken);
     if (dto.ownerAddress !== caller) {
       throw new UnauthorizedException("Owners can only approve HITL for their own intents");
     }
-    const validSignature = verifyStellarMessageSignature(dto.ownerAddress, dto.termsHash, dto.signature);
+    const now = Date.now();
+    const approval = await this.prisma.hitlTermsApproval.findUnique({
+      where: { nonce: dto.nonce },
+    });
+    if (
+      !approval ||
+      approval.ownerAddress !== dto.ownerAddress ||
+      approval.termsHash !== dto.termsHash
+    ) {
+      throw new BadRequestException("Unknown HITL terms request");
+    }
+    if (approval.used) {
+      throw new BadRequestException("HITL approval already used");
+    }
+    if (approval.signature) {
+      throw new BadRequestException("HITL terms request already approved");
+    }
+    if (Number(approval.expiresAtMs) <= now) {
+      throw new BadRequestException("HITL terms request expired");
+    }
+
+    const message = buildHitlSigningMessage({
+      ownerAddress: approval.ownerAddress,
+      termsHash: approval.termsHash,
+      nonce: approval.nonce,
+      expiresAtMs: Number(approval.expiresAtMs),
+    });
+    const validSignature = verifyStellarMessageSignature(
+      dto.ownerAddress,
+      message,
+      dto.signature,
+    );
     if (!validSignature) {
       throw new UnauthorizedException("Invalid HITL signature");
     }
 
-    const existing = await this.prisma.hitlTermsApproval.findFirst({
-      where: { termsHash: dto.termsHash, ownerAddress: dto.ownerAddress },
-    });
-    if (existing?.used) {
-      throw new BadRequestException("HITL approval already used");
-    }
-
-    return this.prisma.hitlTermsApproval.upsert({
-      where: { termsHash_ownerAddress: { termsHash: dto.termsHash, ownerAddress: dto.ownerAddress } },
-      update: {
-        ownerAddress: dto.ownerAddress,
-        signature: dto.signature,
-        approvedAtMs: BigInt(Date.now()),
+    const updated = await this.prisma.hitlTermsApproval.updateMany({
+      where: {
+        id: approval.id,
+        signature: null,
         used: false,
+        expiresAtMs: { gt: BigInt(now) },
       },
-      create: {
-        termsHash: dto.termsHash,
-        ownerAddress: dto.ownerAddress,
-        signature: dto.signature,
-        approvedAtMs: BigInt(Date.now()),
-      },
+      data: { signature: dto.signature, approvedAtMs: BigInt(now) },
     });
+    if (updated.count === 0) {
+      throw new BadRequestException("HITL terms request already approved or expired");
+    }
+    return this.prisma.hitlTermsApproval.findUniqueOrThrow({ where: { id: approval.id } });
   }
 
   canTransition(from: string, to: string): boolean {
@@ -431,6 +621,11 @@ export class IntentsController {
     return this.intents.computeBenchmarkQuote(dto);
   }
 
+  @Post("intents/terms")
+  terms(@Body() dto: IntentTermsDto, @Headers("authorization") accessToken?: string) {
+    return this.intents.buildTerms(accessToken, dto);
+  }
+
   @Post("intents")
   create(@Body() dto: CreateIntentDto, @Headers("authorization") accessToken?: string) {
     return this.intents.createIntent(accessToken, dto);
@@ -446,18 +641,23 @@ export class IntentsController {
     return this.intents.getIntent(id);
   }
 
+  @Post("intents/hitl-approve")
+  approve(@Body() dto: HitlApproveDto, @Headers("authorization") accessToken?: string) {
+    return this.intents.approveHitl(accessToken, dto);
+  }
+
   @Post("intents/:id/hitl-approve")
-  approve(
-    @Param("id") id: string,
+  approveLegacy(
+    @Param("id") _id: string,
     @Body() dto: HitlApproveDto,
     @Headers("authorization") accessToken?: string,
   ) {
-    return this.intents.approveHitl(id, accessToken, dto);
+    return this.intents.approveHitl(accessToken, dto);
   }
 }
 
 @Module({
-  imports: [AuthModule],
+  imports: [AuthModule, PolicyModule],
   controllers: [IntentsController],
   providers: [IntentsService],
   exports: [IntentsService],

@@ -1,7 +1,6 @@
 "use client";
 
 import type { SagaState } from "@arbiter/types";
-import { computeTermsHash } from "@arbiter/types";
 import { ProvenanceBadge, RiskCheckCard, SagaStepper, StrKeyBadge } from "@arbiter/ui";
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
@@ -28,6 +27,25 @@ import {
   type FlowMetricKey,
   type FlowRangeKey,
 } from "@/lib/demo-data";
+
+interface ServerTermsResponse {
+  terms: {
+    ownerAddress: string;
+    assetId: string;
+    destChain: string;
+    destRecipient: string;
+    amountIn7d: string;
+    minOutRaw: string;
+    ttlSec: number;
+    auctionDurationSec: number;
+  };
+  termsHash: string;
+  minOutRaw: string;
+  requiresHitl: boolean;
+  nonce: string | null;
+  expiresAtMs: number | null;
+  signingMessage: string | null;
+}
 
 const METRIC_LABELS: Record<FlowMetricKey, string> = {
   NOTIONAL: "Volume",
@@ -115,7 +133,7 @@ export default function TerminalPage() {
   const [running, setRunning] = useState(false);
   const [submitNote, setSubmitNote] = useState<string | null>(null);
   const [destRecipient, setDestRecipient] = useState("");
-  const [hitlSignature, setHitlSignature] = useState("");
+  const [serverTerms, setServerTerms] = useState<ServerTermsResponse | null>(null);
 
   const [flowMetric, setFlowMetric] = useState<FlowMetricKey>("NOTIONAL");
   const [flowRange, setFlowRange] = useState<FlowRangeKey>("WEEKLY");
@@ -133,9 +151,14 @@ export default function TerminalPage() {
     };
   }, []);
 
+  useEffect(() => {
+    setServerTerms(null);
+  }, [asset, amount, slippage, destRecipient, wallet.address]);
+
   const amountNum = Number(amount || "0");
   const slippageNum = Number(slippage || "0");
   const requiresHitl = amountNum >= 2000;
+  const approvalRequired = serverTerms ? serverTerms.requiresHitl : requiresHitl;
   const allowed =
     amountNum > 0 &&
     amountNum <= 5000 &&
@@ -225,34 +248,45 @@ export default function TerminalPage() {
       headers["Authorization"] = `Bearer ${wallet.accessToken}`;
     }
 
+    const trade = {
+      ownerAddress: wallet.address ?? "",
+      destChain: "base-sepolia",
+      destRecipient,
+      assetId: asset,
+      amountIn7d: String(Math.round(amountNum * 1e7)),
+      maxSlippageBps: slippageNum,
+    };
+
     if (wallet.apiOnline && wallet.address) {
       setRunning(true);
       try {
-        const termsHash = computeTermsHash({
-          owner: wallet.address,
-          assetId: asset,
-          destChain: "base-sepolia",
-          destRecipient,
-          amountIn7d: String(Math.round(amountNum * 1e7)),
-          minOutRaw: "1000000",
-          ttlSec: 300,
-          auctionDurationSec: 30,
-        });
-
-        if (requiresHitl && !hitlSignature) {
-          setSubmitNote("HITL approval required. Please sign the terms hash.");
+        if (!serverTerms) {
+          const terms = await apiFetch<ServerTermsResponse>("/v1/intents/terms", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...headers },
+            body: JSON.stringify(trade),
+          });
+          setServerTerms(terms);
+          setSubmitNote(
+            `Server terms received. termsHash ${terms.termsHash.slice(0, 16)}… minOutRaw ${terms.minOutRaw}`,
+          );
           setRunning(false);
           return;
         }
 
-        if (requiresHitl) {
-          await apiFetch<{ termsHash: string }>("/v1/intents/0xplaceholder/hitl-approve", {
+        if (serverTerms.requiresHitl) {
+          if (!serverTerms.signingMessage || !serverTerms.nonce) {
+            throw new Error("Server terms missing HITL signing challenge");
+          }
+          const signature = await wallet.signAuthMessage(serverTerms.signingMessage);
+          await apiFetch<{ signature: string }>("/v1/intents/hitl-approve", {
             method: "POST",
             headers: { "Content-Type": "application/json", ...headers },
             body: JSON.stringify({
               ownerAddress: wallet.address,
-              signature: hitlSignature,
-              termsHash,
+              signature,
+              termsHash: serverTerms.termsHash,
+              nonce: serverTerms.nonce,
             }),
           });
         }
@@ -261,18 +295,14 @@ export default function TerminalPage() {
           method: "POST",
           headers: { "Content-Type": "application/json", ...headers },
           body: JSON.stringify({
-            ownerAddress: wallet.address,
-            destChain: "base-sepolia",
-            destRecipient,
-            assetId: asset,
+            ...trade,
             venue: "mock-rwa",
             issuer: "backed",
-            amountIn7d: String(Math.round(amountNum * 1e7)),
-            maxSlippageBps: slippageNum,
           }),
         });
         setSagaState(created.state);
         setSubmitNote(`Queued intent ${created.intentId.slice(0, 14)}… in Postgres and WebSocket stream`);
+        setServerTerms(null);
       } catch (err) {
         setSubmitNote(`Intent error: ${(err as Error).message}`);
       } finally {
@@ -536,18 +566,6 @@ export default function TerminalPage() {
                       placeholder="0x..."
                     />
                   </div>
-                  {requiresHitl && (
-                    <div className="field">
-                      <label htmlFor="hitl-signature-input">HITL signature (sign terms hash)</label>
-                      <input
-                        id="hitl-signature-input"
-                        className="input mono"
-                        value={hitlSignature}
-                        onChange={(e) => setHitlSignature(e.target.value)}
-                        placeholder="0x..."
-                      />
-                    </div>
-                  )}
                 </div>
               <div className="field" style={{ marginBottom: 0 }}>
                 <label htmlFor="gear-select">Execution gear</label>
@@ -626,8 +644,26 @@ export default function TerminalPage() {
               </div>
 
               <RiskCheckCard
-                result={{ allowed, requiresHitl, violations, checkedAtMs: Date.now() }}
+                result={{ allowed, requiresHitl: approvalRequired, violations, checkedAtMs: Date.now() }}
               />
+
+              {serverTerms && (
+                <div className="card-subtle" aria-label="Server terms" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div className="muted">Server terms</div>
+                  <div className="mono" style={{ fontSize: 12, wordBreak: "break-all" }}>
+                    <div>minOutRaw: {serverTerms.minOutRaw}</div>
+                    <div>termsHash: {serverTerms.termsHash}</div>
+                    <div>recipient: {serverTerms.terms.destRecipient}</div>
+                    <div>amountIn7d: {serverTerms.terms.amountIn7d}</div>
+                    <div>ttlSec: {serverTerms.terms.ttlSec} · auction: {serverTerms.terms.auctionDurationSec}s</div>
+                    <div>requiresHitl: {String(serverTerms.requiresHitl)}</div>
+                    {serverTerms.nonce && <div>nonce: {serverTerms.nonce}</div>}
+                    {serverTerms.expiresAtMs && (
+                      <div>expires: {new Date(serverTerms.expiresAtMs).toISOString()}</div>
+                    )}
+                  </div>
+                </div>
+              )}
 
               <button
                 type="button"
@@ -639,10 +675,12 @@ export default function TerminalPage() {
                 {running
                   ? "Executing async saga"
                   : wallet.apiOnline && wallet.address
-                    ? requiresHitl
-                      ? "Approve and create intent"
-                      : "Create intent"
-                    : requiresHitl
+                    ? !serverTerms
+                      ? "Fetch server terms"
+                      : serverTerms.requiresHitl
+                        ? "Sign terms and submit"
+                        : "Submit intent"
+                    : approvalRequired
                       ? "Approve and simulate saga"
                       : "Simulate saga"}
               </button>

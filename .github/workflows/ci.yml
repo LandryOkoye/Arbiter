@@ -21,6 +21,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @arbiter/api prisma:generate
       - run: pnpm build
+      - name: API AppModule smoke boot
+        run: pnpm --filter @arbiter/api exec vitest run src/app.module.spec.ts
       - run: pnpm typecheck
       - run: pnpm test
 
