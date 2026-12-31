@@ -1041,4 +1041,34 @@ describe("AgentRunner Gear B cross-chain orchestration", () => {
       /Invalid canonical EVM/,
     );
   });
+
+  it("ensures USDC SAC allowance before CCTP deposit_for_burn", async () => {
+    const signer = Keypair.random();
+    const executor = new LiveSorobanExecutor({
+      rpcUrl: "https://soroban-testnet.stellar.org",
+      networkPassphrase: "Test SDF Network ; September 2015",
+      agentSecret: signer.secret(),
+      escrowContractId: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+      cctpTokenMessengerId: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+      usdcSacId: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+      confirmationAttempts: 1,
+      confirmationPollMs: 0,
+    });
+    const fakeServer = {
+      getAccount: vi.fn(async () => new Account(signer.publicKey(), "1")),
+      getLatestLedger: vi.fn(async () => ({ sequence: 1000 })),
+      simulateTransaction: vi.fn(async () => ({
+        transactionData: {},
+        result: { retval: xdr.ScVal.scvI128(new xdr.Int128Parts({ hi: 0n, lo: 0n })), auth: [] },
+      })),
+      prepareTransaction: vi.fn(async (tx) => tx),
+      sendTransaction: vi.fn(async () => ({ status: "PENDING", hash: "approve-tx" })),
+      getTransaction: vi.fn(async () => ({ status: "SUCCESS" })),
+    };
+    (executor as unknown as { server: typeof fakeServer }).server = fakeServer;
+
+    const txHash = await executor.ensureCctpAllowance(20_000_000n);
+    expect(txHash).toBe("approve-tx");
+    expect(fakeServer.sendTransaction).toHaveBeenCalledTimes(1);
+  });
 });

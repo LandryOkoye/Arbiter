@@ -300,6 +300,7 @@ export class PolicyService {
       approvedVenues: dto.approvedVenues,
       approvedIssuers: dto.approvedIssuers,
       approvedChains: dto.approvedChains,
+      approvedRecipients: dto.approvedRecipients ?? [],
       complianceMode: dto.complianceMode ?? "PERMISSIONLESS",
       paused: dto.paused ?? false,
     });
