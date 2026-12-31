@@ -9,8 +9,8 @@ import {
   Post,
   UnauthorizedException,
 } from "@nestjs/common";
-import { ApiProperty, ApiTags } from "@nestjs/swagger";
-import { IsString } from "class-validator";
+import { ApiProperty, ApiPropertyOptional, ApiTags } from "@nestjs/swagger";
+import { IsBoolean, IsOptional, IsString } from "class-validator";
 import { PrismaService } from "../prisma/prisma.module";
 import { SorobanTxModule, SorobanTxService } from "../stellar/soroban-tx.service";
 import { AuthModule } from "../auth/auth.module";
@@ -34,6 +34,11 @@ class SubmitSignedTxDto {
   @ApiProperty({ description: "Signed Soroban transaction XDR (base64)" })
   @IsString()
   signedXdr!: string;
+
+  @ApiPropertyOptional({ description: "Poll Soroban RPC until transaction succeeds" })
+  @IsOptional()
+  @IsBoolean()
+  waitForConfirmation?: boolean;
 }
 
 @Injectable()
@@ -90,7 +95,7 @@ export class TreasuryService {
     if (dto.ownerAddress !== caller) {
       throw new UnauthorizedException("Owners can only submit transactions for themselves");
     }
-    return this.soroban.submitSignedXdr(dto.signedXdr);
+    return this.soroban.submitSignedXdr(dto.signedXdr, dto.waitForConfirmation ?? false);
   }
 }
 
