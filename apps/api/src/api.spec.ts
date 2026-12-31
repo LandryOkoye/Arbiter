@@ -255,7 +255,9 @@ describe("IntentsService", () => {
     await expect(service.createIntent("token", baseDto)).rejects.toThrow(/themselves/);
   });
 
-  function hitlPrisma(opts: { approval?: { id: string } | null; updateCount?: number } = {}) {
+  function hitlPrisma(
+    opts: { approval?: Record<string, unknown> | null; updateCount?: number } = {},
+  ) {
     const approval = opts.approval === undefined ? null : opts.approval;
     const findFirst = vi.fn(async () => approval);
     const updateMany = vi.fn(async () => ({
@@ -298,17 +300,22 @@ describe("IntentsService", () => {
   });
 
   it("consumes one valid HITL approval atomically with intent creation", async () => {
-    const { prisma, findFirst, updateMany } = hitlPrisma({ approval: { id: "approval-1" } });
+    const serverIntentId = `0x${"ab".repeat(32)}`;
+    const { prisma, findFirst, updateMany } = hitlPrisma({
+      approval: { id: "approval-1", intentId: serverIntentId },
+    });
     const stream = { emitSagaUpdate: vi.fn() } as unknown as SagaStreamGateway;
     const svc = new IntentsService(prisma, stream, makeAuth(), hitlPolicy);
 
-    const intent = await svc.createIntent("token", baseDto);
+    const intent = await svc.createIntent("token", { ...baseDto, intentId: serverIntentId });
     expect(intent.state).toBe("INTENT_CREATED");
+    expect(intent.intentId).toBe(serverIntentId);
     expect(findFirst).toHaveBeenCalledTimes(1);
     const [findArg] = findFirst.mock.calls[0];
     expect(findArg.where.ownerAddress).toBe("GOWNER");
     expect(findArg.where.used).toBe(false);
     expect(findArg.where.signature).toEqual({ not: null });
+    expect(findArg.where.intentId).toBe(serverIntentId);
     expect(typeof findArg.where.termsHash).toBe("string");
     expect(findArg.where.termsHash.length).toBe(64);
     expect(updateMany).toHaveBeenCalledTimes(1);
@@ -318,10 +325,36 @@ describe("IntentsService", () => {
     expect(arg.data.used).toBe(true);
   });
 
+  it("rejects an intent ID that does not match the approved server terms", async () => {
+    const serverIntentId = `0x${"ab".repeat(32)}`;
+    const otherIntentId = `0x${"cd".repeat(32)}`;
+    const { prisma } = hitlPrisma({
+      approval: { id: "approval-1", intentId: serverIntentId },
+    });
+    const svc = new IntentsService(prisma, {} as SagaStreamGateway, makeAuth(), hitlPolicy);
+    await expect(
+      svc.createIntent("token", { ...baseDto, intentId: otherIntentId }),
+    ).rejects.toThrow(/Intent ID does not match HITL approval/);
+  });
+
+  it("uses the terms-issued intentId for non-HITL creation", async () => {
+    const prisma = makeTxPrisma();
+    const svc = new IntentsService(
+      prisma,
+      {} as SagaStreamGateway,
+      makeAuth(),
+      makePolicy(),
+    );
+    const issued = `0x${"ef".repeat(32)}`;
+    const intent = await svc.createIntent("token", { ...baseDto, intentId: issued });
+    expect(intent.intentId).toBe(issued);
+  });
+
   it("rejects unauthenticated HITL approval", async () => {
     await expect(
       service.approveHitl(undefined, {
         ownerAddress: "GOWNER",
+        intentId: `0x${"11".repeat(32)}`,
         signature: "0x" + "00".repeat(64),
         termsHash: "0x" + "44".repeat(32),
         nonce: "nonce-1",
@@ -335,6 +368,7 @@ describe("IntentsService", () => {
     await expect(
       service.approveHitl("token", {
         ownerAddress: owner,
+        intentId: `0x${"11".repeat(32)}`,
         signature: "0x" + "00".repeat(64),
         termsHash: "0x" + "44".repeat(32),
         nonce: "nonce-1",
@@ -344,6 +378,7 @@ describe("IntentsService", () => {
 
   it("rejects bad HITL signature", async () => {
     const owner = Keypair.random().publicKey();
+    const intentId = `0x${"12".repeat(32)}`;
     const nonce = "nonce-bad";
     const termsHash = "44".repeat(32);
     const expiresAtMs = Date.now() + 60_000;
@@ -351,6 +386,7 @@ describe("IntentsService", () => {
       hitlTermsApproval: {
         findUnique: vi.fn(async () => ({
           id: "approval-1",
+          intentId,
           ownerAddress: owner,
           termsHash,
           nonce,
@@ -371,6 +407,7 @@ describe("IntentsService", () => {
     await expect(
       svc.approveHitl("token", {
         ownerAddress: owner,
+        intentId,
         signature: "0x" + "00".repeat(64),
         termsHash,
         nonce,
@@ -380,6 +417,7 @@ describe("IntentsService", () => {
 
   it("rejects an old signature once its nonce/expiry terms request is gone", async () => {
     const owner = Keypair.random().publicKey();
+    const intentId = `0x${"13".repeat(32)}`;
     const termsHash = "44".repeat(32);
     const nonce = "old-nonce";
     const expiresAtMs = Date.now() - 1_000;
@@ -387,6 +425,7 @@ describe("IntentsService", () => {
       hitlTermsApproval: {
         findUnique: vi.fn(async () => ({
           id: "approval-old",
+          intentId,
           ownerAddress: owner,
           termsHash,
           nonce,
@@ -405,6 +444,7 @@ describe("IntentsService", () => {
     await expect(
       svc.approveHitl("token", {
         ownerAddress: owner,
+        intentId,
         signature: "0x" + "00".repeat(64),
         termsHash,
         nonce,
@@ -412,29 +452,40 @@ describe("IntentsService", () => {
     ).rejects.toThrow(/expired/);
   });
 
-  it("accepts a signature over the server-issued nonce/expiry message", async () => {
+  it("accepts a signature over the readable server-issued terms message", async () => {
     const ownerKp = Keypair.random();
     const owner = ownerKp.publicKey();
+    const intentId = `0x${"14".repeat(32)}`;
     const termsHash = "44".repeat(32);
     const nonce = "fresh-nonce";
     const expiresAtMs = Date.now() + 60_000;
-    const signingMessage = buildHitlSigningMessage({
+    const termsFields = {
+      intentId,
       ownerAddress: owner,
+      assetId: "bAAPL",
+      amountIn7d: "2000000000",
+      destRecipient: "0x000000000000000000000000000000000000dEaD",
+      destChain: "base-sepolia",
+      minOutRaw: "9925125000000000000",
       termsHash,
       nonce,
       expiresAtMs,
-    });
+    };
+    const signingMessage = buildHitlSigningMessage(termsFields);
     const signature = Buffer.from(
       ownerKp.sign(Buffer.from(signingMessage, "utf8")),
     ).toString("base64");
-    const findUniqueOrThrow = vi.fn(async () => ({ id: "approval-1", signature }));
+    const findUniqueOrThrow = vi.fn(async () => ({
+      id: "approval-1",
+      intentId,
+      signature,
+    }));
     const prisma = {
       hitlTermsApproval: {
         findUnique: vi.fn(async () => ({
           id: "approval-1",
-          ownerAddress: owner,
-          termsHash,
-          nonce,
+          ...termsFields,
+          signingMessage,
           signature: null,
           used: false,
           expiresAtMs: BigInt(expiresAtMs),
@@ -451,14 +502,52 @@ describe("IntentsService", () => {
     );
     const approved = await svc.approveHitl("token", {
       ownerAddress: owner,
+      intentId,
       signature,
       termsHash,
       nonce,
     } as HitlApproveDto);
     expect(approved.signature).toBe(signature);
+    expect(approved.intentId).toBe(intentId);
   });
 
-  it("issues fresh server terms, minOutRaw, nonce and expiry for HITL trades", async () => {
+  it("rejects an approval whose intentId differs from the terms request", async () => {
+    const owner = Keypair.random().publicKey();
+    const intentId = `0x${"15".repeat(32)}`;
+    const termsHash = "44".repeat(32);
+    const nonce = "fresh-nonce";
+    const prisma = {
+      hitlTermsApproval: {
+        findUnique: vi.fn(async () => ({
+          id: "approval-1",
+          intentId,
+          ownerAddress: owner,
+          termsHash,
+          nonce,
+          signature: null,
+          used: false,
+          expiresAtMs: BigInt(Date.now() + 60_000),
+        })),
+      },
+    } as unknown as PrismaService;
+    const svc = new IntentsService(
+      prisma,
+      {} as SagaStreamGateway,
+      { verifyToken: vi.fn(async () => ({ address: owner })) } as unknown as AuthService,
+      hitlPolicy,
+    );
+    await expect(
+      svc.approveHitl("token", {
+        ownerAddress: owner,
+        intentId: `0x${"16".repeat(32)}`,
+        signature: "0x" + "00".repeat(64),
+        termsHash,
+        nonce,
+      } as HitlApproveDto),
+    ).rejects.toThrow(/Intent ID does not match/);
+  });
+
+  it("issues a server intentId, readable terms message, minOutRaw, nonce and expiry", async () => {
     const create = vi.fn(async (args: any) => args.data);
     const prisma = { hitlTermsApproval: { create } } as unknown as PrismaService;
     const svc = new IntentsService(
@@ -468,17 +557,35 @@ describe("IntentsService", () => {
       hitlPolicy,
     );
     const res = await svc.buildTerms("token", baseDto);
+    expect(res.intentId).toMatch(/^0x[0-9a-f]{64}$/);
+    expect(res.terms.intentId).toBe(res.intentId);
+    expect(res.terms.destRecipientAddress).toBe(baseDto.destRecipient.toLowerCase());
     expect(res.requiresHitl).toBe(true);
     expect(res.minOutRaw).toMatch(/^\d+$/);
     expect(res.terms.minOutRaw).toBe(res.minOutRaw);
     expect(res.termsHash).toHaveLength(64);
     expect(res.nonce).toMatch(/^[0-9a-f]{32}$/);
     expect(res.expiresAtMs).toBeGreaterThan(Date.now());
+    expect(res.signingMessage).toContain(`Intent ID: ${res.intentId}`);
+    expect(res.signingMessage).toContain("Asset: bAAPL");
+    expect(res.signingMessage).toContain("Amount: 200 USDC (2000000000 base units");
+    expect(res.signingMessage).toContain(`Recipient: ${baseDto.destRecipient}`);
+    expect(res.signingMessage).toContain("Chain: base-sepolia");
+    expect(res.signingMessage).toContain("Min Out:");
+    expect(res.signingMessage).toContain(res.minOutRaw);
     expect(res.signingMessage).toContain(res.termsHash);
     expect(res.signingMessage).toContain(res.nonce);
     expect(res.signingMessage).toContain(String(res.expiresAtMs));
     expect(create).toHaveBeenCalledTimes(1);
-    expect(create.mock.calls[0][0].data.nonce).toBe(res.nonce);
+    const created = create.mock.calls[0][0].data;
+    expect(created.intentId).toBe(res.intentId);
+    expect(created.nonce).toBe(res.nonce);
+    expect(created.signingMessage).toBe(res.signingMessage);
+    expect(created.assetId).toBe("bAAPL");
+    expect(created.destChain).toBe("base-sepolia");
+    expect(created.destRecipient).toBe(baseDto.destRecipient);
+    expect(created.amountIn7d).toBe("2000000000");
+    expect(created.minOutRaw).toBe(res.minOutRaw);
   });
 
   it("uses unique OPEN_AUCTION keys so two intents can be created in sequence", async () => {
@@ -538,7 +645,6 @@ describe("SolversService", () => {
 
   it("rejects solver registration by a non-admin", async () => {
     vi.stubEnv("ADMIN_ADDRESSES", admin);
-    vi.stubEnv("ADMIN_STELLAR_SECRET", "");
     try {
       const { svc } = makeSvc(solverOwner);
       await expect(
@@ -554,9 +660,26 @@ describe("SolversService", () => {
     }
   });
 
+  it("does not accept ADMIN_STELLAR_SECRET as admin configuration", async () => {
+    vi.stubEnv("ADMIN_ADDRESSES", "");
+    vi.stubEnv("ADMIN_STELLAR_SECRET", adminKp.secret());
+    try {
+      const { svc } = makeSvc(admin);
+      await expect(
+        svc.register("token", {
+          ownerAddress: solverOwner,
+          label: "solver-1",
+          payoutAddr: "G...",
+          evmAddr: "0x1234",
+        }),
+      ).rejects.toThrow(/admin/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("allows admin registration and rejects bids from a different address", async () => {
     vi.stubEnv("ADMIN_ADDRESSES", admin);
-    vi.stubEnv("ADMIN_STELLAR_SECRET", "");
     try {
       const { svc } = makeSvc(admin);
       const registered = await svc.register("token", {
