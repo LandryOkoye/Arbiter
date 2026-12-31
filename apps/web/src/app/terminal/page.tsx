@@ -1,9 +1,10 @@
 "use client";
 
+import { getAssetConfig } from "@arbiter/config";
 import type { SagaState } from "@arbiter/types";
 import { ProvenanceBadge, RiskCheckCard, SagaStepper, StrKeyBadge } from "@arbiter/ui";
 import Link from "next/link";
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   ArbiterMark,
   IconArrowDownLeft,
@@ -17,16 +18,27 @@ import {
   IconWave,
 } from "@/components/Icons";
 import { useWallet } from "@/components/WalletContext";
-import { apiFetch } from "@/lib/api";
 import {
-  DEMO_FLOW_SERIES,
-  DEMO_INTENTS,
-  DEMO_OWNER_G,
-  DEMO_VAULT_W,
+  apiFetch,
+  authHeaders,
+  exportRowsToCsv,
+  formatUsd,
   formatUsdc7d,
-  type FlowMetricKey,
-  type FlowRangeKey,
-} from "@/lib/demo-data";
+  shortId,
+  usdcTo7d,
+  type ApiIntent,
+  type ApiPolicyMirror,
+  type TreasurySummaryResponse,
+} from "@/lib/api";
+
+type FlowMetricKey = "NOTIONAL" | "SOLVER_A" | "DIRECT_B";
+type FlowRangeKey = "WEEKLY" | "MONTHLY";
+
+interface FlowPoint {
+  label: string;
+  value: number;
+  fills: number;
+}
 
 interface ServerTermsResponse {
   intentId: string;
@@ -34,6 +46,7 @@ interface ServerTermsResponse {
     intentId: string;
     ownerAddress: string;
     assetId: string;
+    assetDecimals?: number;
     destChain: string;
     destRecipient: string;
     destRecipientAddress: string;
@@ -48,6 +61,13 @@ interface ServerTermsResponse {
   nonce: string | null;
   expiresAtMs: number | null;
   signingMessage: string | null;
+  navSnapshot?: {
+    referencePrice7d: string;
+    spotPrice7d: string;
+    pegDriftBps: number;
+    observedAtMs: number;
+    source: string;
+  };
 }
 
 const METRIC_LABELS: Record<FlowMetricKey, string> = {
@@ -77,52 +97,56 @@ const STATUS_BADGE: Record<SagaState, { label: string; cls: string }> = {
   REFUNDED: { label: "Refunded", cls: "bad" },
 };
 
-const EXPOSURE_CAP = 5_000;
-const EXPOSURE_SLICES = [
-  { key: "bAAPL", label: "bAAPL settled", amount: 500, color: "#ededed" },
-  { key: "bCSPX", label: "bCSPX settled", amount: 700, color: "#85858b" },
-  { key: "flight", label: "In flight", amount: 1_000, color: "#ff641a" },
-] as const;
-
-const EXPOSURE_USED = EXPOSURE_SLICES.reduce((sum, slice) => sum + slice.amount, 0);
-const EXPOSURE_HEADROOM = Math.max(0, EXPOSURE_CAP - EXPOSURE_USED);
-
-function formatUsd(value: number): string {
-  return value.toLocaleString("en-US", {
-    style: "currency",
-    currency: "USD",
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
-}
-
 function formatAxisTick(value: number): string {
   if (value <= 0) return "$0";
   if (value >= 1000) return `$${Math.round(value / 1000)}k`;
   return `$${Math.round(value)}`;
 }
 
-function exportIntentsCsv() {
-  const header = "intentId,assetId,destChain,amountIn7d,state,gear,winningSolver,fillProofHash";
-  const lines = DEMO_INTENTS.map((i) =>
-    [
-      i.intentId,
-      i.assetId,
-      i.destChain,
-      i.amountIn7d,
-      i.state,
-      i.gear ?? "",
-      i.winningSolver ?? "",
-      i.fillProofHash ?? "",
-    ].join(","),
-  );
-  const blob = new Blob([[header, ...lines].join("\n")], { type: "text/csv" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = "arbiter-terminal-sagas.csv";
-  a.click();
-  URL.revokeObjectURL(url);
+function buildFlowBuckets(
+  intents: ApiIntent[],
+  range: FlowRangeKey,
+  metric: FlowMetricKey,
+): FlowPoint[] {
+  const now = new Date();
+  const buckets: Array<{ key: string; label: string; value: number; fills: number }> = [];
+
+  if (range === "WEEKLY") {
+    for (let i = 10; i >= 0; i--) {
+      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+      const key = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+      const label = d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+      buckets.push({ key, label, value: 0, fills: 0 });
+    }
+  } else {
+    for (let i = 10; i >= 0; i--) {
+      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      const key = `${d.getFullYear()}-${d.getMonth()}`;
+      const label = d.toLocaleDateString("en-US", { month: "short" });
+      buckets.push({ key, label, value: 0, fills: 0 });
+    }
+  }
+
+  const index = new Map(buckets.map((b, idx) => [b.key, idx]));
+  for (const intent of intents) {
+    if (metric === "SOLVER_A" && intent.gear !== "SOLVER_AUCTION") continue;
+    if (metric === "DIRECT_B" && intent.gear !== "DIRECT_ROUTE") continue;
+    const ms = Number(intent.createdAtMs);
+    if (!Number.isFinite(ms)) continue;
+    const d = new Date(ms);
+    const key =
+      range === "WEEKLY"
+        ? `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`
+        : `${d.getFullYear()}-${d.getMonth()}`;
+    const idx = index.get(key);
+    if (idx === undefined) continue;
+    const bucket = buckets[idx];
+    if (!bucket) continue;
+    bucket.value += Number(intent.amountIn7d) / 1e7;
+    bucket.fills += 1;
+  }
+
+  return buckets.map(({ label, value, fills }) => ({ label, value, fills }));
 }
 
 export default function TerminalPage() {
@@ -138,49 +162,119 @@ export default function TerminalPage() {
   const [destRecipient, setDestRecipient] = useState("");
   const [serverTerms, setServerTerms] = useState<ServerTermsResponse | null>(null);
 
+  const [intents, setIntents] = useState<ApiIntent[]>([]);
+  const [treasury, setTreasury] = useState<TreasurySummaryResponse | null>(null);
+  const [policy, setPolicy] = useState<ApiPolicyMirror | null>(null);
+  const [loadingData, setLoadingData] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
   const [flowMetric, setFlowMetric] = useState<FlowMetricKey>("NOTIONAL");
   const [flowRange, setFlowRange] = useState<FlowRangeKey>("WEEKLY");
-  const [selectedBarIdx, setSelectedBarIdx] = useState(7);
+  const [selectedBarIdx, setSelectedBarIdx] = useState(10);
   const [searchQuery, setSearchQuery] = useState("");
   const [stateFilter, setStateFilter] = useState<"ALL" | SagaState>("ALL");
   const [cardMode, setCardMode] = useState<"PASSPORT" | "VAULT">("PASSPORT");
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
   const composerRef = useRef<HTMLDivElement | null>(null);
-  const timersRef = useRef<number[]>([]);
+
+  const loadWorkspaceData = useCallback(async () => {
+    if (!wallet.apiOnline) {
+      setIntents([]);
+      setTreasury(null);
+      setPolicy(null);
+      setLoadError(null);
+      return;
+    }
+    setLoadingData(true);
+    setLoadError(null);
+    try {
+      const intentPath = wallet.address
+        ? `/v1/intents?owner=${encodeURIComponent(wallet.address)}`
+        : "/v1/intents";
+      const [intentRows, treasuryRes, policyRes] = await Promise.all([
+        apiFetch<ApiIntent[]>(intentPath),
+        wallet.address
+          ? apiFetch<TreasurySummaryResponse>(`/v1/treasury/${wallet.address}`).catch(() => null)
+          : Promise.resolve(null),
+        wallet.address
+          ? apiFetch<ApiPolicyMirror | null>(`/v1/policy/${wallet.address}`).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      setIntents(intentRows);
+      setTreasury(treasuryRes);
+      setPolicy(policyRes);
+    } catch (err) {
+      setLoadError((err as Error).message);
+    } finally {
+      setLoadingData(false);
+    }
+  }, [wallet.address, wallet.apiOnline]);
 
   useEffect(() => {
-    return () => {
-      for (const id of timersRef.current) window.clearTimeout(id);
-    };
-  }, []);
+    void loadWorkspaceData();
+  }, [loadWorkspaceData]);
+
+  useEffect(() => {
+    if (wallet.lastSagaEvent?.state) {
+      setSagaState(wallet.lastSagaEvent.state as SagaState);
+      setSubmitNote(
+        `Live stream: ${shortId(wallet.lastSagaEvent.intentId)} → ${wallet.lastSagaEvent.state}`,
+      );
+      void loadWorkspaceData();
+    }
+  }, [wallet.lastSagaEvent, loadWorkspaceData]);
 
   useEffect(() => {
     setServerTerms(null);
   }, [asset, amount, slippage, destRecipient, wallet.address]);
 
-  const amountNum = Number(amount || "0");
-  const slippageNum = Number(slippage || "0");
-  const requiresHitl = amountNum >= 2000;
-  const approvalRequired = serverTerms ? serverTerms.requiresHitl : requiresHitl;
-  const allowed =
-    amountNum > 0 &&
-    amountNum <= 5000 &&
-    slippageNum >= 0 &&
-    slippageNum <= 100 &&
-    /^0x[0-9a-fA-F]{40}$/.test(destRecipient);
-  const refPrice = asset === "bCSPX" ? 580 : 200;
-  const expectedShares = amountNum > 0 ? ((amountNum * 0.9975) / refPrice).toFixed(4) : "0.0000";
+  const assetCfg = getAssetConfig(asset);
+  const refPrice = assetCfg ? Number(assetCfg.referencePrice7d) / 1e7 : 200;
 
-  const violations: string[] = [];
-  if (amountNum <= 0) violations.push("Enter a positive USDC amount");
-  if (amountNum > 5000) violations.push("Exceeds policy passport max trade size ($5,000.00)");
-  if (slippageNum < 0) violations.push("Slippage bps cannot be negative");
-  if (slippageNum > 100) violations.push("Slippage exceeds policy passport cap (100 bps)");
-  if (destRecipient && !/^0x[0-9a-fA-F]{40}$/.test(destRecipient)) {
-    violations.push("Destination recipient must be a valid EVM address");
+  let amountIn7d = "0";
+  let amountParseError: string | null = null;
+  try {
+    amountIn7d = usdcTo7d(amount || "0");
+  } catch (err) {
+    amountParseError = (err as Error).message;
   }
 
-  const flowPoints = DEMO_FLOW_SERIES[flowRange][flowMetric];
+  const amountNum = Number(amount || "0");
+  const slippageNum = Number(slippage || "0");
+  const maxTradeLimit = policy ? Number(policy.maxTradeSize7d) / 1e7 : null;
+  const maxSlippageCap = policy ? policy.maxSlippageBps : 100;
+  const hitlThreshold = policy ? Number(policy.hitlThreshold7d) / 1e7 : null;
+
+  const requiresHitl = hitlThreshold !== null && hitlThreshold > 0 && amountNum >= hitlThreshold;
+  const approvalRequired = serverTerms ? serverTerms.requiresHitl : requiresHitl;
+
+  const violations: string[] = [];
+  if (amountParseError) {
+    violations.push(amountParseError);
+  } else if (BigInt(amountIn7d) <= 0n) {
+    violations.push("Enter a positive USDC amount");
+  } else if (BigInt(amountIn7d) % 10n !== 0n) {
+    violations.push("Amount in 7d units must be divisible by 10 (6-decimal CCTP boundary)");
+  }
+  if (maxTradeLimit !== null && maxTradeLimit > 0 && amountNum > maxTradeLimit) {
+    violations.push(`Exceeds policy passport max trade size (${formatUsd(maxTradeLimit)})`);
+  }
+  if (!Number.isInteger(slippageNum) || slippageNum < 0) {
+    violations.push("Slippage bps must be a non-negative integer");
+  } else if (slippageNum > maxSlippageCap) {
+    violations.push(`Slippage exceeds cap (${maxSlippageCap} bps)`);
+  }
+  if (!/^0x[0-9a-fA-F]{40}$/.test(destRecipient)) {
+    violations.push("Destination recipient must be a valid 0x EVM address");
+  }
+  const allowed = violations.length === 0;
+  const expectedShares =
+    amountNum > 0 && refPrice > 0 ? ((amountNum * 0.9975) / refPrice).toFixed(4) : "0.0000";
+
+  const flowPoints = useMemo(
+    () => buildFlowBuckets(intents, flowRange, flowMetric),
+    [intents, flowRange, flowMetric],
+  );
   const rawMax = Math.max(...flowPoints.map((p) => p.value), 1);
   const chartCeiling = Math.ceil(rawMax / 5000) * 5000 || 5000;
   const yTicks = [chartCeiling, chartCeiling * 0.66, chartCeiling * 0.33, 0];
@@ -189,7 +283,7 @@ export default function TerminalPage() {
 
   const filteredIntents = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return DEMO_INTENTS.filter((i) => {
+    return intents.filter((i) => {
       if (stateFilter !== "ALL" && i.state !== stateFilter) return false;
       if (!q) return true;
       return (
@@ -199,12 +293,56 @@ export default function TerminalPage() {
         i.state.toLowerCase().includes(q)
       );
     });
-  }, [searchQuery, stateFilter]);
+  }, [intents, searchQuery, stateFilter]);
 
   const inFlightIntents = useMemo(
-    () => DEMO_INTENTS.filter((i) => i.state === "LEG_DISPATCHED" || i.state === "AUCTION_OPEN"),
-    [],
+    () =>
+      intents.filter(
+        (i) =>
+          i.state === "INTENT_CREATED" ||
+          i.state === "AUCTION_OPEN" ||
+          i.state === "LEG_DISPATCHED",
+      ),
+    [intents],
   );
+
+  // Daily policy limit utilization computed from last-24h live intents.
+  const exposureStats = useMemo(() => {
+    const cutoff = Date.now() - 86_400_000;
+    let bAapl = 0;
+    let bCspx = 0;
+    let inFlight = 0;
+    for (const intent of intents) {
+      if (Number(intent.createdAtMs) < cutoff) continue;
+      if (intent.state === "REFUNDED" || intent.state === "TIMED_OUT") continue;
+      const usd = Number(intent.amountIn7d) / 1e7;
+      if (intent.state === "SETTLED") {
+        if (intent.assetId === "bAAPL") bAapl += usd;
+        else bCspx += usd;
+      } else {
+        inFlight += usd;
+      }
+    }
+    const used = bAapl + bCspx + inFlight;
+    const cap = policy ? Number(policy.dailyVolumeCap7d) / 1e7 : 0;
+    return {
+      cap,
+      used,
+      headroom: Math.max(0, cap - used),
+      usedPct: cap > 0 ? Math.min(100, Math.round((used / cap) * 100)) : 0,
+      slices: [
+        { key: "bAAPL", label: "bAAPL settled", amount: bAapl, color: "#ededed" },
+        { key: "bCSPX", label: "Other settled", amount: bCspx, color: "#85858b" },
+        { key: "flight", label: "In flight", amount: inFlight, color: "#ff641a" },
+      ],
+    };
+  }, [intents, policy]);
+
+  const liquidUsd = treasury ? Number(treasury.liquidUsdc7d) / 1e7 : 0;
+  const yieldUsd = treasury ? Number(treasury.parkedYieldUsdc7d) / 1e7 : 0;
+  const escrowUsd = treasury ? Number(treasury.escrowedUsdc7d) / 1e7 : 0;
+  const totalLiquidityUsd = liquidUsd + yieldUsd + escrowUsd;
+  const hasTreasury = Boolean(treasury && wallet.address && wallet.apiOnline);
 
   const allFilteredSelected =
     filteredIntents.length > 0 && filteredIntents.every((i) => Boolean(selectedIds[i.intentId]));
@@ -233,107 +371,110 @@ export default function TerminalPage() {
     if (s?.[1]) setSlippage(s[1]);
   }
 
-  useEffect(() => {
-    if (wallet.lastSagaEvent?.state) {
-      setSagaState(wallet.lastSagaEvent.state as SagaState);
-      setSubmitNote(
-        `Live stream: ${wallet.lastSagaEvent.intentId.slice(0, 10)}… → ${wallet.lastSagaEvent.state}`,
-      );
-    }
-  }, [wallet.lastSagaEvent]);
+  function exportIntentsCsv() {
+    const header = "intentId,assetId,destChain,amountIn7d,state,gear,winningSolver,fillProofHash";
+    const lines = filteredIntents.map((i) =>
+      [
+        i.intentId,
+        i.assetId,
+        i.destChain,
+        i.amountIn7d,
+        i.state,
+        i.gear ?? "",
+        i.winningSolver ?? "",
+        i.fillProofHash ?? "",
+      ].join(","),
+    );
+    exportRowsToCsv("arbiter-terminal-sagas.csv", header, lines);
+  }
 
-  async function simulateSaga() {
+  async function submitIntent() {
     if (!allowed || running) return;
     setSubmitNote(null);
 
-    const headers: Record<string, string> = {};
-    if (wallet.accessToken) {
-      headers["Authorization"] = `Bearer ${wallet.accessToken}`;
+    if (!wallet.apiOnline) {
+      setSubmitNote("API offline — start @arbiter/api to request server terms and queue intents.");
+      return;
     }
-
-    const trade = {
-      ownerAddress: wallet.address ?? "",
-      destChain: "base-sepolia",
-      destRecipient,
-      assetId: asset,
-      amountIn7d: String(Math.round(amountNum * 1e7)),
-      maxSlippageBps: slippageNum,
-    };
-
-    if (wallet.apiOnline && wallet.address) {
-      setRunning(true);
-      try {
-        if (!serverTerms) {
-          const terms = await apiFetch<ServerTermsResponse>("/v1/intents/terms", {
-            method: "POST",
-            headers: { "Content-Type": "application/json", ...headers },
-            body: JSON.stringify(trade),
-          });
-          setServerTerms(terms);
-          setSubmitNote(
-            `Server terms received. termsHash ${terms.termsHash.slice(0, 16)}… minOutRaw ${terms.minOutRaw}`,
-          );
-          setRunning(false);
-          return;
-        }
-
-        if (serverTerms.requiresHitl) {
-          if (!serverTerms.signingMessage || !serverTerms.nonce) {
-            throw new Error("Server terms missing HITL signing challenge");
-          }
-          const signature = await wallet.signAuthMessage(serverTerms.signingMessage);
-          await apiFetch<{ signature: string }>("/v1/intents/hitl-approve", {
-            method: "POST",
-            headers: { "Content-Type": "application/json", ...headers },
-            body: JSON.stringify({
-              ownerAddress: wallet.address,
-              intentId: serverTerms.intentId,
-              signature,
-              termsHash: serverTerms.termsHash,
-              nonce: serverTerms.nonce,
-            }),
-          });
-        }
-
-        let created: { intentId: string; state: SagaState };
-        try {
-          created = await apiFetch<{ intentId: string; state: SagaState }>("/v1/intents", {
-            method: "POST",
-            headers: { "Content-Type": "application/json", ...headers },
-            body: JSON.stringify({
-              ...trade,
-              intentId: serverTerms.intentId,
-              venue: "mock-rwa",
-              issuer: "backed",
-            }),
-          });
-        } catch (err) {
-          setServerTerms(null);
-          throw err;
-        }
-        setSagaState(created.state);
-        setSubmitNote(`Queued intent ${created.intentId.slice(0, 14)}… in Postgres and WebSocket stream`);
-        setServerTerms(null);
-      } catch (err) {
-        setSubmitNote(`Intent error: ${(err as Error).message}`);
-      } finally {
-        setRunning(false);
-      }
+    if (!wallet.address) {
+      setSubmitNote("Connect Freighter first to request intent terms.");
+      return;
+    }
+    if (!wallet.accessToken) {
+      setSubmitNote("Click Sign in in the top bar to authenticate with Freighter first.");
       return;
     }
 
-    for (const id of timersRef.current) window.clearTimeout(id);
-    timersRef.current = [];
+    const headers = authHeaders(wallet.accessToken);
+    const trade = {
+      ownerAddress: wallet.address,
+      destChain: "base-sepolia",
+      destRecipient,
+      assetId: asset,
+      amountIn7d,
+      maxSlippageBps: slippageNum,
+    };
+
     setRunning(true);
-    setSagaState("INTENT_CREATED");
-    timersRef.current.push(
-      window.setTimeout(() => setSagaState("AUCTION_OPEN"), 650),
-      window.setTimeout(() => setSagaState("LEG_DISPATCHED"), 1450),
-      window.setTimeout(() => {
-        setSagaState("SETTLED");
-        setRunning(false);
-      }, 2400),
-    );
+    try {
+      if (!serverTerms) {
+        const terms = await apiFetch<ServerTermsResponse>("/v1/intents/terms", {
+          method: "POST",
+          headers,
+          body: JSON.stringify(trade),
+        });
+        setServerTerms(terms);
+        setSubmitNote(
+          `Server terms received. termsHash ${shortId(terms.termsHash, 10, 6)} · minOutRaw ${terms.minOutRaw}`,
+        );
+        return;
+      }
+
+      if (serverTerms.requiresHitl) {
+        if (!serverTerms.signingMessage || !serverTerms.nonce) {
+          throw new Error("Server terms missing HITL signing challenge");
+        }
+        const signature = await wallet.signAuthMessage(serverTerms.signingMessage);
+        await apiFetch<{ signature: string }>("/v1/intents/hitl-approve", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            ownerAddress: wallet.address,
+            intentId: serverTerms.intentId,
+            signature,
+            termsHash: serverTerms.termsHash,
+            nonce: serverTerms.nonce,
+          }),
+        });
+      }
+
+      let created: { intentId: string; state: SagaState };
+      try {
+        created = await apiFetch<{ intentId: string; state: SagaState }>("/v1/intents", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            ...trade,
+            intentId: serverTerms.intentId,
+            venue: "mock-rwa",
+            issuer: "backed",
+          }),
+        });
+      } catch (err) {
+        setServerTerms(null);
+        throw err;
+      }
+      setSagaState(created.state);
+      setSubmitNote(
+        `Queued intent ${shortId(created.intentId, 10, 6)} in Postgres (on-chain create_intent XDR lands in Step 2).`,
+      );
+      setServerTerms(null);
+      await loadWorkspaceData();
+    } catch (err) {
+      setSubmitNote(`Intent error: ${(err as Error).message}`);
+    } finally {
+      setRunning(false);
+    }
   }
 
   function focusComposer() {
@@ -344,12 +485,19 @@ export default function TerminalPage() {
     setSelectedIds((prev) => ({ ...prev, [intentId]: !prev[intentId] }));
   }
 
-  const usedPct = Math.round((EXPOSURE_USED / EXPOSURE_CAP) * 100);
+  const cardAddress =
+    cardMode === "PASSPORT" ? wallet.address : treasury?.vaultContractId || null;
 
   return (
     <div className="t-cockpit">
       {/* Main settlement desk column */}
       <div className="t-cockpit-main">
+        {loadError && (
+          <div className="t-wallet-error" role="alert">
+            Failed to load terminal data: {loadError}
+          </div>
+        )}
+
         <div className="t-toolbar">
           <div className="t-toolbar-actions">
             <button type="button" className="btn primary" onClick={focusComposer}>
@@ -360,39 +508,65 @@ export default function TerminalPage() {
               <IconVault size={16} />
               <span>Manage vault</span>
             </Link>
-            <button type="button" className="btn ghost" onClick={exportIntentsCsv}>
+            <button
+              type="button"
+              className="btn ghost"
+              disabled={filteredIntents.length === 0}
+              onClick={exportIntentsCsv}
+            >
               <IconDownload size={16} />
               <span>Export CSV</span>
             </button>
+            <button
+              type="button"
+              className="btn ghost"
+              disabled={loadingData || !wallet.apiOnline}
+              onClick={() => void loadWorkspaceData()}
+            >
+              <IconRefresh size={16} />
+              <span>{loadingData ? "Refreshing" : "Refresh"}</span>
+            </button>
           </div>
           <div className="t-toolbar-meta mono">
-            <span className="t-status-dot warn" />
-            <span>P30 · Two-gear router · Demo data</span>
-          </div>
-        </div>
-
-        {/* Stat row — numbers, label, and grounded context only */}
-        <div className="grid-3">
-          <div className="kpi-card">
-            <span className="kpi-label">Total vault liquidity</span>
-            <div className="kpi">{formatUsd(23_750)}</div>
-            <span className="kpi-meta">$4,250.00 liquid USDC</span>
-          </div>
-          <div className="kpi-card">
-            <span className="kpi-label">Idle yield parked</span>
-            <div className="kpi">{formatUsd(18_500)}</div>
-            <span className="kpi-meta">4.6% APY target · 77.9% of vault</span>
-          </div>
-          <div className="kpi-card">
-            <span className="kpi-label">Active escrow locks</span>
-            <div className="kpi">{formatUsd(1_000)}</div>
-            <span className="kpi-meta">
-              {inFlightIntents.length} {inFlightIntents.length === 1 ? "saga" : "sagas"} in flight
+            <span className={`t-status-dot ${wallet.apiOnline ? "ok" : "warn"}`} />
+            <span>
+              {wallet.apiOnline
+                ? `P30 · Live API · ${intents.length} intents`
+                : "P30 · API offline"}
             </span>
           </div>
         </div>
 
-        {/* Moment 1: Settlement flow chart */}
+        {/* Stat row — live Soroban vault + Postgres escrow */}
+        <div className="grid-3">
+          <div className="kpi-card">
+            <span className="kpi-label">Total vault liquidity</span>
+            <div className="kpi">{hasTreasury ? formatUsd(totalLiquidityUsd) : "—"}</div>
+            <span className="kpi-meta">
+              {hasTreasury
+                ? `${formatUsd(liquidUsd)} liquid USDC`
+                : "Connect Freighter with API online"}
+            </span>
+          </div>
+          <div className="kpi-card">
+            <span className="kpi-label">Idle yield parked</span>
+            <div className="kpi">{hasTreasury ? formatUsd(yieldUsd) : "—"}</div>
+            <span className="kpi-meta">
+              {hasTreasury ? (treasury?.yieldSource ?? "M1 Mock") : "No wallet loaded"}
+            </span>
+          </div>
+          <div className="kpi-card">
+            <span className="kpi-label">Active escrow locks</span>
+            <div className="kpi">{hasTreasury ? formatUsd(escrowUsd) : "—"}</div>
+            <span className="kpi-meta">
+              {wallet.apiOnline
+                ? `${inFlightIntents.length} ${inFlightIntents.length === 1 ? "saga" : "sagas"} in flight`
+                : "API offline"}
+            </span>
+          </div>
+        </div>
+
+        {/* Settlement flow chart — bucketed from live intents */}
         <section className="card" aria-label="Settlement flow chart">
           <div
             className="card-head"
@@ -400,9 +574,9 @@ export default function TerminalPage() {
           >
             <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
               <span className="kpi-label">
-                Settlement flow · {flowRange === "WEEKLY" ? "Rolling 11 sessions" : "Rolling 11 months"}
+                Intent volume · {flowRange === "WEEKLY" ? "Rolling 11 days" : "Rolling 11 months"}
               </span>
-              <div className="kpi">{formatUsd(flowTotal)}</div>
+              <div className="kpi">{wallet.apiOnline ? formatUsd(flowTotal) : "—"}</div>
             </div>
             <div className="seg-group" role="group" aria-label="Chart range">
               <button
@@ -410,7 +584,7 @@ export default function TerminalPage() {
                 className={`seg-btn${flowRange === "WEEKLY" ? " active" : ""}`}
                 onClick={() => setFlowRange("WEEKLY")}
               >
-                Weekly
+                Daily
               </button>
               <button
                 type="button"
@@ -449,7 +623,7 @@ export default function TerminalPage() {
               <span className="muted mono" style={{ fontVariantNumeric: "tabular-nums" }}>
                 {activePoint.label} ·{" "}
                 <span style={{ color: "var(--text)" }}>{formatUsd(activePoint.value)}</span> ·{" "}
-                {activePoint.fills} fills
+                {activePoint.fills} intents
               </span>
             )}
           </div>
@@ -469,7 +643,7 @@ export default function TerminalPage() {
                 </div>
                 <div className="chart-bars">
                   {flowPoints.map((pt, idx) => {
-                    const ratio = Math.max(0.06, Math.min(1, pt.value / chartCeiling));
+                    const ratio = pt.value > 0 ? Math.max(0.06, Math.min(1, pt.value / chartCeiling)) : 0.02;
                     const isActive = idx === selectedBarIdx;
                     return (
                       <button
@@ -477,7 +651,7 @@ export default function TerminalPage() {
                         type="button"
                         className={`chart-bar-slot${isActive ? " active" : ""}`}
                         onClick={() => setSelectedBarIdx(idx)}
-                        aria-label={`${pt.label}: ${formatUsd(pt.value)}, ${pt.fills} fills`}
+                        aria-label={`${pt.label}: ${formatUsd(pt.value)}, ${pt.fills} intents`}
                         aria-pressed={isActive}
                       >
                         {isActive && (
@@ -515,7 +689,10 @@ export default function TerminalPage() {
         <section ref={composerRef} className="card">
           <div className="card-head">
             <h2>Agent composer</h2>
-            <ProvenanceBadge provenance="CANONICAL" pegDriftBps={asset === "bCSPX" ? 8 : 11} />
+            <ProvenanceBadge
+              provenance="CANONICAL"
+              pegDriftBps={serverTerms?.navSnapshot?.pegDriftBps ?? 0}
+            />
           </div>
 
           <div style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
@@ -548,36 +725,36 @@ export default function TerminalPage() {
                   <option value="bCSPX">bCSPX — Backed S&amp;P 500 (Base Sepolia)</option>
                 </select>
               </div>
-                <div className="grid-2">
-                  <div className="field">
-                    <label htmlFor="amount-input">Spend (USDC)</label>
-                    <input
-                      id="amount-input"
-                      className="input mono"
-                      value={amount}
-                      onChange={(e) => setAmount(e.target.value)}
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor="slippage-input">Max slippage (bps)</label>
-                    <input
-                      id="slippage-input"
-                      className="input mono"
-                      value={slippage}
-                      onChange={(e) => setSlippage(e.target.value)}
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor="dest-recipient-input">Destination recipient</label>
-                    <input
-                      id="dest-recipient-input"
-                      className="input mono"
-                      value={destRecipient}
-                      onChange={(e) => setDestRecipient(e.target.value)}
-                      placeholder="0x..."
-                    />
-                  </div>
+              <div className="grid-2">
+                <div className="field">
+                  <label htmlFor="amount-input">Spend (USDC)</label>
+                  <input
+                    id="amount-input"
+                    className="input mono"
+                    value={amount}
+                    onChange={(e) => setAmount(e.target.value)}
+                  />
                 </div>
+                <div className="field">
+                  <label htmlFor="slippage-input">Max slippage (bps)</label>
+                  <input
+                    id="slippage-input"
+                    className="input mono"
+                    value={slippage}
+                    onChange={(e) => setSlippage(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="dest-recipient-input">Destination recipient</label>
+                  <input
+                    id="dest-recipient-input"
+                    className="input mono"
+                    value={destRecipient}
+                    onChange={(e) => setDestRecipient(e.target.value)}
+                    placeholder="0x..."
+                  />
+                </div>
+              </div>
               <div className="field" style={{ marginBottom: 0 }}>
                 <label htmlFor="gear-select">Execution gear</label>
                 <select
@@ -659,7 +836,11 @@ export default function TerminalPage() {
               />
 
               {serverTerms && (
-                <div className="card-subtle" aria-label="Server terms" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <div
+                  className="card-subtle"
+                  aria-label="Server terms"
+                  style={{ display: "flex", flexDirection: "column", gap: 6 }}
+                >
                   <div className="muted">Server terms</div>
                   <div className="mono" style={{ fontSize: 12, wordBreak: "break-all" }}>
                     <div>intentId: {serverTerms.intentId}</div>
@@ -669,7 +850,10 @@ export default function TerminalPage() {
                     <div>recipient: {serverTerms.terms.destRecipientAddress}</div>
                     <div>minOutRaw: {serverTerms.minOutRaw}</div>
                     <div>termsHash: {serverTerms.termsHash}</div>
-                    <div>ttlSec: {serverTerms.terms.ttlSec} · auction: {serverTerms.terms.auctionDurationSec}s</div>
+                    <div>
+                      ttlSec: {serverTerms.terms.ttlSec} · auction:{" "}
+                      {serverTerms.terms.auctionDurationSec}s
+                    </div>
                     <div>requiresHitl: {String(serverTerms.requiresHitl)}</div>
                     {serverTerms.nonce && <div>nonce: {serverTerms.nonce}</div>}
                     {serverTerms.expiresAtMs && (
@@ -696,20 +880,22 @@ export default function TerminalPage() {
                 type="button"
                 className="btn primary"
                 style={{ width: "100%" }}
-                onClick={() => void simulateSaga()}
+                onClick={() => void submitIntent()}
                 disabled={!allowed || running}
               >
                 {running
-                  ? "Executing async saga"
-                  : wallet.apiOnline && wallet.address
-                    ? !serverTerms
-                      ? "Fetch server terms"
-                      : serverTerms.requiresHitl
-                        ? "Sign terms and submit"
-                        : "Submit intent"
-                    : approvalRequired
-                      ? "Approve and simulate saga"
-                      : "Simulate saga"}
+                  ? "Submitting intent…"
+                  : !wallet.apiOnline
+                    ? "API offline"
+                    : !wallet.address
+                      ? "Connect Freighter to trade"
+                      : !wallet.accessToken
+                        ? "Sign in to trade"
+                        : !serverTerms
+                          ? "Fetch server terms"
+                          : serverTerms.requiresHitl
+                            ? "Sign terms and submit"
+                            : "Submit intent"}
               </button>
               {submitNote && (
                 <div className="muted mono" style={{ color: "var(--text-secondary)" }}>
@@ -789,13 +975,13 @@ export default function TerminalPage() {
                           aria-label={`Select intent ${intent.intentId}`}
                         />
                       </td>
-                      <td className="mono" style={{ fontSize: 12, whiteSpace: "nowrap" }}>
-                        {intent.intentId}
+                      <td className="mono" style={{ fontSize: 12, whiteSpace: "nowrap" }} title={intent.intentId}>
+                        {shortId(intent.intentId)}
                       </td>
                       <td style={{ whiteSpace: "nowrap" }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                           <span className="asset-avatar">
-                            {intent.assetId === "bAAPL" ? "AP" : "SP"}
+                            {intent.assetId.slice(1, 3).toUpperCase()}
                           </span>
                           <div>
                             <div style={{ fontWeight: 500 }}>{intent.assetId}</div>
@@ -824,7 +1010,11 @@ export default function TerminalPage() {
                 {filteredIntents.length === 0 && (
                   <tr>
                     <td colSpan={6} style={{ textAlign: "center", color: "var(--text-muted)", padding: 24 }}>
-                      No sagas match &ldquo;{searchQuery}&rdquo;
+                      {!wallet.apiOnline
+                        ? "API offline — no live sagas loaded."
+                        : searchQuery
+                          ? `No sagas match "${searchQuery}"`
+                          : "No intents submitted yet."}
                     </td>
                   </tr>
                 )}
@@ -854,7 +1044,7 @@ export default function TerminalPage() {
               className={`seg-btn${cardMode === "VAULT" ? " active" : ""}`}
               onClick={() => setCardMode("VAULT")}
             >
-              W-Vault
+              Vault
             </button>
           </div>
           <Link href="/policy" className="btn sm">
@@ -862,13 +1052,19 @@ export default function TerminalPage() {
           </Link>
         </div>
 
-        {/* Moment 2: Anodized graphite account card */}
+        {/* Anodized graphite account card */}
         <div className="metallic-card">
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
             <IconWave size={16} style={{ color: "var(--text-secondary)" }} />
             <div style={{ textAlign: "right" }}>
               <div className="mono" style={{ fontSize: 12, lineHeight: "16px", color: "var(--text)" }}>
-                {cardMode === "PASSPORT" ? "•••• •••• 000A" : "CAP-84 •••• 0001"}
+                {cardMode === "PASSPORT"
+                  ? wallet.address
+                    ? `•••• ${wallet.address.slice(-4)}`
+                    : "Not connected"
+                  : treasury?.vaultContractId
+                    ? `CAP-84 •••• ${treasury.vaultContractId.slice(-4)}`
+                    : "Unconfigured"}
               </div>
               <div className="mono muted" style={{ marginTop: 4 }}>
                 P30 · 180d TTL
@@ -879,7 +1075,11 @@ export default function TerminalPage() {
           <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
             <div className="metallic-chip" aria-hidden="true" />
             <span className="mono" style={{ fontSize: 12, lineHeight: "16px", color: "var(--text-secondary)" }}>
-              {cardMode === "PASSPORT" ? "HITL ≥ $2,000.00 · 50 bps" : "Muxed sub-balance"}
+              {cardMode === "PASSPORT"
+                ? policy
+                  ? `HITL ≥ ${formatUsdc7d(policy.hitlThreshold7d)} · ${policy.maxSlippageBps} bps`
+                  : "No policy loaded"
+                : "Soroban treasury vault"}
             </span>
           </div>
 
@@ -888,7 +1088,13 @@ export default function TerminalPage() {
               <div className="muted" style={{ marginBottom: 4 }}>
                 {cardMode === "PASSPORT" ? "Smart account owner" : "Treasury contract"}
               </div>
-              <StrKeyBadge address={cardMode === "PASSPORT" ? DEMO_OWNER_G : DEMO_VAULT_W} />
+              {cardAddress ? (
+                <StrKeyBadge address={cardAddress} />
+              ) : (
+                <span className="mono muted" style={{ fontSize: 11.5 }}>
+                  —
+                </span>
+              )}
             </div>
             <div
               style={
@@ -922,8 +1128,8 @@ export default function TerminalPage() {
             <button
               type="button"
               className="t-icon-btn"
-              aria-label="Reset saga simulator"
-              onClick={() => setSagaState("INTENT_CREATED")}
+              aria-label="Refresh workspace data"
+              onClick={() => void loadWorkspaceData()}
               style={{ width: 36, height: 36 }}
             >
               <IconRefresh size={16} />
@@ -931,13 +1137,13 @@ export default function TerminalPage() {
           </div>
         </div>
 
-        {/* Daily policy limit — mathematically exact proportional bar */}
+        {/* Daily policy limit — computed from live policy + last 24h intents */}
         <section className="card">
           <div className="card-head" style={{ marginBottom: 8 }}>
             <h3>Daily policy limit</h3>
-            <span className="pill ok">
+            <span className={`pill ${policy && !policy.paused ? "ok" : policy?.paused ? "bad" : ""}`}>
               <span className="pill-dot" />
-              Active
+              {policy ? (policy.paused ? "Paused" : "Active") : "Unset"}
             </span>
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -945,55 +1151,68 @@ export default function TerminalPage() {
               className="mono"
               style={{ fontSize: 20, lineHeight: "24px", fontWeight: 500, color: "var(--text)" }}
             >
-              {formatUsd(EXPOSURE_USED)}
+              {wallet.apiOnline ? formatUsd(exposureStats.used) : "—"}
             </span>
             <span className="muted mono">
-              {usedPct}% of {formatUsd(EXPOSURE_CAP)} daily cap
+              {exposureStats.cap > 0
+                ? `${exposureStats.usedPct}% of ${formatUsd(exposureStats.cap)} daily cap`
+                : "Set a Policy Passport to enforce a daily cap"}
             </span>
           </div>
 
           <div
             className="exposure-bar"
             role="img"
-            aria-label={`${usedPct}% of ${formatUsd(EXPOSURE_CAP)} daily policy limit used`}
+            aria-label={
+              exposureStats.cap > 0
+                ? `${exposureStats.usedPct}% of ${formatUsd(exposureStats.cap)} daily policy limit used`
+                : "No daily policy cap configured"
+            }
           >
-            {EXPOSURE_SLICES.map((slice) => (
+            {exposureStats.cap > 0 ? (
+              exposureStats.slices.map((slice) => (
+                <div
+                  key={slice.key}
+                  className="exposure-seg"
+                  style={{
+                    width: `${Math.min(100, (slice.amount / exposureStats.cap) * 100)}%`,
+                    background: slice.color,
+                  }}
+                />
+              ))
+            ) : (
               <div
-                key={slice.key}
                 className="exposure-seg"
-                style={{
-                  width: `${(slice.amount / EXPOSURE_CAP) * 100}%`,
-                  background: slice.color,
-                }}
+                style={{ width: "100%", background: "rgba(237, 237, 237, 0.08)" }}
               />
-            ))}
+            )}
           </div>
 
           <div className="exposure-legend">
-            {EXPOSURE_SLICES.map((slice) => (
+            {exposureStats.slices.map((slice) => (
               <div key={slice.key} className="exposure-legend-row">
                 <span className="exposure-legend-label">
                   <span className="swatch" style={{ background: slice.color }} />
                   <span>{slice.label}</span>
                 </span>
                 <span className="mono" style={{ color: "var(--text)" }}>
-                  {formatUsd(slice.amount)} ({Math.round((slice.amount / EXPOSURE_CAP) * 100)}%)
+                  {formatUsd(slice.amount)}
                 </span>
               </div>
             ))}
-            <div className="exposure-legend-row">
-              <span className="exposure-legend-label">
-                <span className="swatch" style={{ background: "rgba(237, 237, 237, 0.14)" }} />
-                <span>Headroom</span>
-              </span>
-              <span className="mono">
-                {formatUsd(EXPOSURE_HEADROOM)} ({100 - usedPct}%)
-              </span>
-            </div>
+            {exposureStats.cap > 0 && (
+              <div className="exposure-legend-row">
+                <span className="exposure-legend-label">
+                  <span className="swatch" style={{ background: "rgba(237, 237, 237, 0.14)" }} />
+                  <span>Headroom</span>
+                </span>
+                <span className="mono">{formatUsd(exposureStats.headroom)}</span>
+              </div>
+            )}
           </div>
         </section>
 
-        {/* Active attestations derived from in-flight intents */}
+        {/* Active attestations derived from live in-flight intents */}
         <section className="card">
           <div className="card-head" style={{ marginBottom: 12 }}>
             <h3>Active attestations</h3>
@@ -1008,7 +1227,7 @@ export default function TerminalPage() {
           </div>
           {inFlightIntents.length > 0 ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              {inFlightIntents.map((intent) => (
+              {inFlightIntents.slice(0, 4).map((intent) => (
                 <div
                   key={intent.intentId}
                   className="card-subtle"
@@ -1016,14 +1235,14 @@ export default function TerminalPage() {
                 >
                   <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
                     <span className="asset-avatar">
-                      {intent.assetId === "bAAPL" ? "AP" : "SP"}
+                      {intent.assetId.slice(1, 3).toUpperCase()}
                     </span>
                     <div style={{ minWidth: 0 }}>
                       <div style={{ fontSize: 13, lineHeight: "20px", fontWeight: 500 }}>
                         {intent.assetId} · {intent.destChain}
                       </div>
                       <div className="muted mono">
-                        {intent.intentId} · CCTP Iris
+                        {shortId(intent.intentId)} · {intent.axelarMessageId ? "Axelar GMP" : "Pending dispatch"}
                       </div>
                     </div>
                   </div>
@@ -1041,7 +1260,7 @@ export default function TerminalPage() {
             </div>
           ) : (
             <p className="muted" style={{ margin: 0 }}>
-              No cross-chain attestations in flight
+              {wallet.apiOnline ? "No cross-chain attestations in flight" : "API offline"}
             </p>
           )}
           <Link href="/ledger" className="btn ghost sm" style={{ width: "100%", marginTop: 12 }}>

@@ -5,49 +5,74 @@ import { RiskCheckCard } from "@arbiter/ui";
 import { useState } from "react";
 import { IconCheck, IconCopy, IconSpark } from "@/components/Icons";
 import { useWallet } from "@/components/WalletContext";
-import { apiFetch } from "@/lib/api";
+import { apiFetch, usdcTo7d } from "@/lib/api";
 
 const PRESETS = [
-  { label: "Standard ($1.5k)", amt: "1500", drift: "18", slip: "45" },
-  { label: "HITL Trigger ($2.5k)", amt: "2500", drift: "22", slip: "60" },
-  { label: "Drift Breach (75 bps)", amt: "1000", drift: "75", slip: "40" },
-  { label: "Cap Exceeded ($7k)", amt: "7000", drift: "12", slip: "35" },
+  { label: "Standard ($1.5k)", amt: "1500", slip: "45" },
+  { label: "HITL Trigger ($2.5k)", amt: "2500", slip: "60" },
+  { label: "Slippage Breach (150 bps)", amt: "1000", slip: "150" },
+  { label: "Cap Exceeded ($7k)", amt: "7000", slip: "35" },
 ];
 
 export default function PassportPlaygroundPage() {
   const wallet = useWallet();
+  const [ownerInput, setOwnerInput] = useState("");
   const [amountUsd, setAmountUsd] = useState("1500");
-  const [driftBps, setDriftBps] = useState("18");
   const [slippageBps, setSlippageBps] = useState("45");
   const [copied, setCopied] = useState(false);
   const [liveResult, setLiveResult] = useState<PolicyCheckResult | null>(null);
+  const [checkError, setCheckError] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
 
+  const effectiveOwner = wallet.address ?? ownerInput.trim();
   const amt = Number(amountUsd || "0");
-  const drift = Number(driftBps || "0");
   const slip = Number(slippageBps || "0");
 
-  const violations: string[] = [];
-  if (amt <= 0) violations.push("Proposed trade size must be positive");
-  if (amt > 5000) violations.push("Exceeds maxTradeSize7d ($5,000)");
-  if (drift > 50) violations.push(`Peg drift ${drift} bps breaches circuit breaker (50 bps)`);
-  if (slip > 100) violations.push(`Slippage ${slip} bps exceeds maxSlippageBps (100 bps)`);
+  let amountIn7d = "0";
+  let amountError: string | null = null;
+  try {
+    amountIn7d = usdcTo7d(amountUsd || "0");
+  } catch (err) {
+    amountError = (err as Error).message;
+  }
 
-  const payload = JSON.stringify(
-    {
-      ownerAddress: "GD...000A",
-      callerAddress: "GAGENT...REBAL1",
-      assetId: "bAAPL",
-      destChain: "base-sepolia",
-      venue: "uniswap-v3",
-      issuer: "backed",
-      amountIn7d: String(Math.round(Math.max(0, amt) * 1e7)),
-      maxSlippageBps: slip,
-      pegDriftBps: drift,
-    },
-    null,
-    2,
-  );
+  const requestBody = {
+    ownerAddress: effectiveOwner || "<stellar-owner-address>",
+    callerAddress: effectiveOwner || "<stellar-caller-address>",
+    assetId: "bAAPL",
+    destChain: "base-sepolia",
+    venue: "uniswap-v3",
+    issuer: "backed",
+    amountIn7d,
+    maxSlippageBps: slip,
+  };
+  const payload = JSON.stringify(requestBody, null, 2);
+
+  async function runLiveCheck() {
+    setChecking(true);
+    setCheckError(null);
+    setLiveResult(null);
+    try {
+      if (!wallet.apiOnline) {
+        throw new Error("API is offline — start @arbiter/api to run a live policy check.");
+      }
+      if (!effectiveOwner) {
+        throw new Error("Connect Freighter or enter a Stellar owner address first.");
+      }
+      if (amountError) {
+        throw new Error(amountError);
+      }
+      const res = await apiFetch<PolicyCheckResult>("/v1/policy/check", {
+        method: "POST",
+        body: JSON.stringify(requestBody),
+      });
+      setLiveResult(res);
+    } catch (err) {
+      setCheckError((err as Error).message);
+    } finally {
+      setChecking(false);
+    }
+  }
 
   async function copyPayload() {
     try {
@@ -65,7 +90,7 @@ export default function PassportPlaygroundPage() {
         <div className="card-head">
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <IconSpark size={16} style={{ color: "var(--ember)" }} />
-            <h2>External Agent Policy Check Simulator</h2>
+            <h2>External Agent Policy Check Playground</h2>
           </div>
           <span className="mono muted" style={{ fontSize: 10.5 }}>
             POST /v1/policy/check
@@ -75,6 +100,8 @@ export default function PassportPlaygroundPage() {
           Any authorized bot or agent can query{" "}
           <span className="mono">POST /v1/policy/check</span> or Soroban{" "}
           <span className="mono">policy-passport::validate_intent</span> before routing capital.
+          Peg drift is verified server-side from the signed NAV snapshot (caller-supplied{" "}
+          <span className="mono">pegDriftBps</span> is ignored).
         </p>
 
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 16 }}>
@@ -85,8 +112,8 @@ export default function PassportPlaygroundPage() {
               className="btn sm ghost"
               onClick={() => {
                 setAmountUsd(p.amt);
-                setDriftBps(p.drift);
                 setSlippageBps(p.slip);
+                setLiveResult(null);
               }}
             >
               {p.label}
@@ -94,22 +121,28 @@ export default function PassportPlaygroundPage() {
           ))}
         </div>
 
+        {!wallet.address && (
+          <div className="field">
+            <label htmlFor="pg-owner">Owner Address (G… / C… / W…)</label>
+            <input
+              id="pg-owner"
+              className="input mono"
+              placeholder="G..."
+              value={ownerInput}
+              onChange={(e) => setOwnerInput(e.target.value)}
+            />
+          </div>
+        )}
         <div className="field">
           <label htmlFor="pg-amt">Proposed Trade Size (USDC)</label>
           <input
             id="pg-amt"
             className="input mono"
             value={amountUsd}
-            onChange={(e) => setAmountUsd(e.target.value)}
-          />
-        </div>
-        <div className="field">
-          <label htmlFor="pg-drift">Oracle/NAV Peg Drift (bps)</label>
-          <input
-            id="pg-drift"
-            className="input mono"
-            value={driftBps}
-            onChange={(e) => setDriftBps(e.target.value)}
+            onChange={(e) => {
+              setAmountUsd(e.target.value);
+              setLiveResult(null);
+            }}
           />
         </div>
         <div className="field">
@@ -118,60 +151,50 @@ export default function PassportPlaygroundPage() {
             id="pg-slip"
             className="input mono"
             value={slippageBps}
-            onChange={(e) => setSlippageBps(e.target.value)}
+            onChange={(e) => {
+              setSlippageBps(e.target.value);
+              setLiveResult(null);
+            }}
           />
         </div>
 
-        <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+        <div style={{ display: "flex", gap: 8, marginBottom: 12, alignItems: "center", flexWrap: "wrap" }}>
           <button
             type="button"
             className="btn primary sm"
-            disabled={checking}
-            onClick={async () => {
-              setChecking(true);
-              try {
-                const res = await apiFetch<PolicyCheckResult>("/v1/policy/check", {
-                  method: "POST",
-                  body: JSON.stringify({
-                    ownerAddress: wallet.address ?? "GDARBITERDEMOOWNERADDRESSTESTNET00000000000000000000000A",
-                    callerAddress: wallet.address ?? "GDARBITERDEMOOWNERADDRESSTESTNET00000000000000000000000A",
-                    assetId: "bAAPL",
-                    destChain: "base-sepolia",
-                    venue: "uniswap-v3",
-                    issuer: "backed",
-                    amountIn7d: String(Math.round(Math.max(0, amt) * 1e7)),
-                    maxSlippageBps: slip,
-                    pegDriftBps: drift,
-                  }),
-                });
-                setLiveResult(res);
-              } catch {
-                setLiveResult(null);
-              } finally {
-                setChecking(false);
-              }
-            }}
+            disabled={checking || amt < 0}
+            onClick={() => void runLiveCheck()}
           >
             {checking ? "Querying API…" : "Run Live /v1/policy/check"}
           </button>
+          {liveResult && (
+            <span className="pill ok">
+              <span className="pill-dot" />
+              Live API result
+            </span>
+          )}
         </div>
 
-        <RiskCheckCard
-          result={
-            liveResult ?? {
-              allowed: violations.length === 0,
-              requiresHitl: amt >= 2000,
-              violations,
-              checkedAtMs: Date.now(),
-            }
-          }
-        />
+        {checkError && (
+          <div className="t-wallet-error" role="alert" style={{ marginBottom: 12 }}>
+            {checkError}
+          </div>
+        )}
+
+        {liveResult ? (
+          <RiskCheckCard result={liveResult} />
+        ) : (
+          <div className="card-subtle muted" style={{ fontSize: 12 }}>
+            Run a live check against <span className="mono">POST /v1/policy/check</span> to evaluate the
+            owner&apos;s saved Policy Passport and signed NAV snapshot.
+          </div>
+        )}
       </section>
 
       <section className="card" style={{ display: "flex", flexDirection: "column" }}>
         <div className="card-head">
           <h2>Sample Request Payload</h2>
-          <button type="button" className="btn sm ghost" onClick={copyPayload}>
+          <button type="button" className="btn sm ghost" onClick={() => void copyPayload()}>
             {copied ? <IconCheck size={13} /> : <IconCopy size={13} />}
             <span>{copied ? "Copied" : "Copy JSON"}</span>
           </button>

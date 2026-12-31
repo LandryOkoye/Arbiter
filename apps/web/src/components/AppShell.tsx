@@ -20,7 +20,6 @@ import {
   IconX,
 } from "@/components/Icons";
 import { useWallet } from "@/components/WalletContext";
-import { DEMO_OWNER_G } from "@/lib/demo-data";
 
 interface NavItem {
   href: string;
@@ -211,7 +210,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             <h1 className="t-page-title">{pageTitle}</h1>
             <span className="t-topbar-status">
               <span className={`t-status-dot ${wallet.apiOnline ? "ok" : "warn"}`} />
-              <span>{wallet.apiOnline ? "API live" : "Demo data"}</span>
+              <span>{wallet.apiOnline ? "API live" : "API offline"}</span>
             </span>
           </div>
 
@@ -230,6 +229,16 @@ export function AppShell({ children }: { children: ReactNode }) {
             {wallet.address ? (
               <div className="t-wallet-connected">
                 <StrKeyBadge address={wallet.address} />
+                {wallet.apiOnline && !wallet.accessToken && (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={wallet.connecting}
+                    onClick={() => void wallet.authenticate()}
+                  >
+                    {wallet.connecting ? "Signing…" : "Sign in"}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn ghost sm"
@@ -246,7 +255,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                 className="btn sm"
                 disabled={wallet.connecting}
                 onClick={() => void wallet.connect()}
-                title={wallet.error ?? `Connect Freighter Testnet wallet (demo address: ${DEMO_OWNER_G.slice(0, 8)}…)`}
+                title={wallet.error ?? "Connect Freighter Testnet wallet"}
               >
                 {wallet.connecting ? "Connecting" : "Connect Freighter"}
               </button>
