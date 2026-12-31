@@ -66,6 +66,8 @@ pub struct HitlApprovedEvent {
     pub intent_id: BytesN<32>,
 }
 
+const MAX_ORACLE_AGE_SEC: u64 = 300;
+
 #[contract]
 pub struct PolicyPassportContract;
 
@@ -391,9 +393,15 @@ impl PolicyPassportContract {
         }
 
         let now = env.ledger().timestamp();
-        if (nav.observed_at_sec > now && policy.max_oracle_age_sec > 0)
-            || (policy.max_oracle_age_sec > 0
-                && now.saturating_sub(nav.observed_at_sec) > policy.max_oracle_age_sec)
+        let effective_max_age = if policy.max_oracle_age_sec == 0
+            || policy.max_oracle_age_sec > MAX_ORACLE_AGE_SEC
+        {
+            MAX_ORACLE_AGE_SEC
+        } else {
+            policy.max_oracle_age_sec
+        };
+        if nav.observed_at_sec > now
+            || now.saturating_sub(nav.observed_at_sec) > effective_max_age
         {
             return PolicyCheckResult {
                 allowed: false,
@@ -734,6 +742,47 @@ mod tests {
         let r_stale = client.validate_intent(&owner, &bot, &intent_id, &summary, &stale_nav);
         assert!(!r_stale.allowed);
         assert_eq!(r_stale.error_code, ArbiterError::StaleOracleSnapshot as u32);
+
+        let future_nav = signed_nav(
+            &env,
+            "bAAPL",
+            2_000_000_000,
+            2_004_000_000,
+            20,
+            now + 1,
+        );
+        let r_future = client.validate_intent(&owner, &bot, &intent_id, &summary, &future_nav);
+        assert!(!r_future.allowed);
+        assert_eq!(r_future.error_code, ArbiterError::StaleOracleSnapshot as u32);
+
+        let mut p_age = client.get_policy(&owner).unwrap();
+        p_age.max_oracle_age_sec = 0;
+        client.set_policy(&owner, &p_age);
+        let r_disabled = client.validate_intent(&owner, &bot, &intent_id, &summary, &stale_nav);
+        assert!(!r_disabled.allowed);
+        assert_eq!(r_disabled.error_code, ArbiterError::StaleOracleSnapshot as u32);
+
+        p_age.max_oracle_age_sec = 100;
+        client.set_policy(&owner, &p_age);
+        let tightened_nav = signed_nav(
+            &env,
+            "bAAPL",
+            2_000_000_000,
+            2_004_000_000,
+            20,
+            now - 101,
+        );
+        let r_tightened = client.validate_intent(&owner, &bot, &intent_id, &summary, &tightened_nav);
+        assert!(!r_tightened.allowed);
+        assert_eq!(r_tightened.error_code, ArbiterError::StaleOracleSnapshot as u32);
+
+        p_age.max_oracle_age_sec = 600;
+        client.set_policy(&owner, &p_age);
+        let r_loosened = client.validate_intent(&owner, &bot, &intent_id, &summary, &stale_nav);
+        assert!(!r_loosened.allowed);
+        assert_eq!(r_loosened.error_code, ArbiterError::StaleOracleSnapshot as u32);
+        p_age.max_oracle_age_sec = 300;
+        client.set_policy(&owner, &p_age);
 
         // Asset mismatch is rejected even with a valid signature for another asset
         let other_asset_nav = signed_nav(

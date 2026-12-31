@@ -1,16 +1,23 @@
 import { Keypair } from "@stellar/stellar-sdk";
-import { createHash } from "node:crypto";
 import { getAssetConfig, type AssetConfig } from "@arbiter/config";
 import type { NavSnapshot, SignedNavSnapshot } from "@arbiter/types";
 
 const NAV_MAGIC = Buffer.from("ARBN", "ascii");
-const MOCK_ORACLE_SEED = createHash("sha256")
-  .update("arbiter-m1-mock-nav-oracle-v1")
-  .digest();
 
 export function getNavOracleKeypair(): Keypair {
   const secret = process.env.NAV_ORACLE_SECRET?.trim();
-  return secret ? Keypair.fromSecret(secret) : Keypair.fromRawEd25519Seed(MOCK_ORACLE_SEED);
+  if (!secret) {
+    throw new Error("NAV_ORACLE_SECRET is required");
+  }
+  try {
+    return Keypair.fromSecret(secret);
+  } catch {
+    throw new Error("NAV_ORACLE_SECRET is not a valid Stellar secret seed");
+  }
+}
+
+export function assertNavOracleConfigured(): void {
+  getNavOracleKeypair();
 }
 
 export function getNavOraclePublicKey(): string {
@@ -111,7 +118,7 @@ export function createSignedNavSnapshot(
     spotPrice7d: asset.referencePrice7d.toString(),
     pegDriftBps: 0,
     observedAtMs,
-    source: "arbiter-mock-nav-oracle",
+    source: "arbiter-nav-oracle",
   });
 }
 

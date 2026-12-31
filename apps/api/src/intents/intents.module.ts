@@ -463,12 +463,21 @@ export class IntentsService {
     }
     const navSnapshot = createSignedNavSnapshot(asset);
     const refPrice7d = BigInt(navSnapshot.referencePrice7d);
-    const fee7d = (amountIn7d * 25n) / 10_000n;
+    const feeAllowanceBps = 25n;
+    const fee7d = (amountIn7d * feeAllowanceBps) / 10_000n;
     const netIn7d = amountIn7d - fee7d;
     const expectedOut7d = (netIn7d * 10_000_000n) / refPrice7d;
     const minOut7d = (expectedOut7d * BigInt(10_000 - dto.maxSlippageBps)) / 10_000n;
     const expectedOutRaw = normalize7ToDecimals(expectedOut7d, asset.decimals);
-    const minOutRaw = normalize7ToDecimals(minOut7d, asset.decimals);
+    const grossExpectedOut7d = (amountIn7d * 10_000_000n) / refPrice7d;
+    const grossExpectedOutRaw = normalize7ToDecimals(grossExpectedOut7d, asset.decimals);
+    const contractMinOutRaw =
+      (grossExpectedOutRaw *
+        (10_000n - BigInt(dto.maxSlippageBps) - feeAllowanceBps)) /
+      10_000n;
+    const legacyMinOutRaw = normalize7ToDecimals(minOut7d, asset.decimals);
+    const minOutRaw =
+      legacyMinOutRaw > contractMinOutRaw ? legacyMinOutRaw : contractMinOutRaw;
     const now = Date.now();
     const routeHash =
       "0x" +

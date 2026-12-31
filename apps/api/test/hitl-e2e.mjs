@@ -78,6 +78,7 @@ function assert(condition, message) {
   if (!condition) throw new Error(`E2E assertion failed: ${message}`);
 }
 
+const TEST_NAV_ORACLE_SECRET = "SBBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEE5BQ";
 const port = await freePort();
 const base = `http://127.0.0.1:${port}`;
 let apiOutput = "";
@@ -88,6 +89,7 @@ const child = spawn(process.execPath, ["dist/main.js"], {
     API_PORT: String(port),
     DATABASE_URL: databaseUrl,
     JWT_SECRET: process.env.JWT_SECRET ?? "e2e-jwt-secret-at-least-16-chars",
+    NAV_ORACLE_SECRET: process.env.NAV_ORACLE_SECRET?.trim() || TEST_NAV_ORACLE_SECRET,
   },
   stdio: ["ignore", "pipe", "pipe"],
 });

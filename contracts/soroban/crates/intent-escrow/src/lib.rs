@@ -200,6 +200,7 @@ pub enum EscrowDataKey {
     TokenRegistry(AssetChainKey),
     Solver(String),
     RefundGrace,
+    FeeAllowanceBps,
     Intent(BytesN<32>),
 }
 
@@ -268,6 +269,8 @@ pub struct IntentEscrowContract;
 const MIN_REFUND_GRACE_SEC: u64 = 15 * 60;
 const MAX_REFUND_GRACE_SEC: u64 = 7 * 24 * 60 * 60;
 const DEFAULT_REFUND_GRACE_SEC: u64 = 6 * 60 * 60;
+const DEFAULT_FEE_ALLOWANCE_BPS: u32 = 25;
+const MAX_FEE_ALLOWANCE_BPS: u32 = 100;
 const MAX_TTL_SEC: u64 = 24 * 60 * 60;
 
 fn deps(env: &Env) -> Result<DepsConfig, ArbiterError> {
@@ -367,6 +370,9 @@ impl IntentEscrowContract {
         env.storage()
             .instance()
             .set(&EscrowDataKey::RefundGrace, &DEFAULT_REFUND_GRACE_SEC);
+        env.storage()
+            .instance()
+            .set(&EscrowDataKey::FeeAllowanceBps, &DEFAULT_FEE_ALLOWANCE_BPS);
         extend_instance_ttl(&env);
         Ok(())
     }
@@ -414,6 +420,38 @@ impl IntentEscrowContract {
             .instance()
             .get(&EscrowDataKey::RefundGrace)
             .ok_or(ArbiterError::NotInitialized)
+    }
+
+    pub fn set_fee_allowance(env: Env, fee_allowance_bps: u32) -> Result<(), ArbiterError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&EscrowDataKey::Admin)
+            .ok_or(ArbiterError::NotInitialized)?;
+        admin.require_auth();
+        if fee_allowance_bps > MAX_FEE_ALLOWANCE_BPS {
+            return Err(ArbiterError::InvalidAmount);
+        }
+        env.storage()
+            .instance()
+            .set(&EscrowDataKey::FeeAllowanceBps, &fee_allowance_bps);
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    pub fn set_fee_allowance_bps(env: Env, fee_allowance_bps: u32) -> Result<(), ArbiterError> {
+        Self::set_fee_allowance(env, fee_allowance_bps)
+    }
+
+    pub fn get_fee_allowance(env: Env) -> Result<u32, ArbiterError> {
+        env.storage()
+            .instance()
+            .get(&EscrowDataKey::FeeAllowanceBps)
+            .ok_or(ArbiterError::NotInitialized)
+    }
+
+    pub fn get_fee_allowance_bps(env: Env) -> Result<u32, ArbiterError> {
+        Self::get_fee_allowance(env)
     }
 
     pub fn set_token_registration(
@@ -557,6 +595,33 @@ impl IntentEscrowContract {
                 dest_chain: params.dest_chain.clone(),
             }))
             .ok_or(ArbiterError::TokenNotRegistered)?;
+
+        let fee_allowance_bps: u32 = env
+            .storage()
+            .instance()
+            .get(&EscrowDataKey::FeeAllowanceBps)
+            .unwrap_or(DEFAULT_FEE_ALLOWANCE_BPS);
+        let discount_bps = params
+            .max_slippage_bps
+            .checked_add(fee_allowance_bps)
+            .ok_or(ArbiterError::InvalidAmount)?;
+        if discount_bps > 10_000 {
+            return Err(ArbiterError::InvalidAmount);
+        }
+        let expected_out_7d = params
+            .amount_in_7d
+            .checked_mul(10_000_000)
+            .ok_or(ArbiterError::DecimalOverflow)?
+            / benchmark_price_7d;
+        let expected_out_raw =
+            normalize_decimals(expected_out_7d, 7, registration.decimals)?.amount;
+        let min_out_required = expected_out_raw
+            .checked_mul((10_000 - discount_bps) as i128)
+            .ok_or(ArbiterError::DecimalOverflow)?
+            / 10_000;
+        if params.min_out_raw < min_out_required {
+            return Err(ArbiterError::SlippageExceeded);
+        }
 
         let d = deps(&env)?;
         let policy = PolicyClient::new(&env, &d.policy);
@@ -1210,6 +1275,12 @@ mod tests {
         nav
     }
 
+    fn default_min_out(amount_7d: i128) -> i128 {
+        let expected_out_7d = amount_7d * 10_000_000 / 2_000_000_000;
+        let expected_out_raw = expected_out_7d / 10;
+        expected_out_raw * (10_000 - 50 - DEFAULT_FEE_ALLOWANCE_BPS as i128) / 10_000
+    }
+
     fn make_params(env: &Env, owner: &Address, id_byte: u8, amount_7d: i128) -> CreateIntentParams {
         CreateIntentParams {
             intent_id: BytesN::from_array(env, &[id_byte; 32]),
@@ -1222,7 +1293,7 @@ mod tests {
             issuer: String::from_str(env, "backed"),
             asset_provenance: AssetProvenance::Canonical,
             amount_in_7d: amount_7d,
-            min_out_raw: 1_000_000,
+            min_out_raw: default_min_out(amount_7d),
             max_slippage_bps: 50,
             route_hash: BytesN::from_array(env, &[9u8; 32]),
             auction_duration_sec: 30,
@@ -1246,7 +1317,7 @@ mod tests {
             token: b32(env, 0x22),
             recipient: b32(env, 0x33),
             filler: b32(env, 0x44),
-            amount_in_6d: 250_000_000,
+            amount_in_6d: 100_000_000,
             amount_out_raw: 1_050_000,
             filled_at_sec: env.ledger().timestamp(),
             nonce: 1,
@@ -1255,7 +1326,7 @@ mod tests {
 
     fn dispatched_gear_a(id_byte: u8) -> (Fixture<'static>, BytesN<32>) {
         let f = setup();
-        let params = make_params(&f.env, &f.owner, id_byte, 2_500_000_000);
+        let params = make_params(&f.env, &f.owner, id_byte, 1_000_000_000);
         let id = params.intent_id.clone();
         f.escrow.create_intent(&params);
         f.escrow.open_auction(&id);
@@ -1282,18 +1353,20 @@ mod tests {
         f.escrow.select_solver_and_dispatch(
             &id,
             &String::from_str(&f.env, "solver-alpha"),
-            &1_050_000,
+            &1_250_000,
             &b32(&f.env, 0x44),
         );
 
-        let proof = valid_gear_a_proof(&f.env, &id);
+        let mut proof = valid_gear_a_proof(&f.env, &id);
+        proof.amount_in_6d = 250_000_000;
+        proof.amount_out_raw = 1_250_000;
         let payload = encode_fill_proof(&f.env, &proof).unwrap();
         f.escrow.settle_intent(&payload);
 
         assert_eq!(f.escrow.get_intent(&id).unwrap().state, SagaState::Settled);
         let rec = f.ledger.get_record(&id).unwrap();
         assert_eq!(rec.state, SagaState::Settled);
-        assert_eq!(rec.realized_out_raw, 1_050_000);
+        assert_eq!(rec.realized_out_raw, 1_250_000);
         assert!(rec.has_fill_proof);
     }
 
@@ -1526,7 +1599,7 @@ mod tests {
         assert!(f.escrow.try_settle_intent(&payload).is_err());
 
         let mut wrong_amount_in = base.clone();
-        wrong_amount_in.amount_in_6d = 249_999_999;
+        wrong_amount_in.amount_in_6d = 99_999_999;
         let payload = encode_fill_proof(&f.env, &wrong_amount_in).unwrap();
         assert!(f.escrow.try_settle_intent(&payload).is_err());
 
@@ -1536,7 +1609,7 @@ mod tests {
         assert!(f.escrow.try_settle_intent(&payload).is_err());
 
         let mut low_out = base.clone();
-        low_out.amount_out_raw = 999_999;
+        low_out.amount_out_raw = 496_249;
         let payload = encode_fill_proof(&f.env, &low_out).unwrap();
         assert!(f.escrow.try_settle_intent(&payload).is_err());
 
@@ -1678,6 +1751,62 @@ mod tests {
         assert_eq!(
             f.escrow.get_intent(&equal_id).unwrap().auction_deadline_sec,
             10_100
+        );
+    }
+
+    #[test]
+    fn test_create_intent_min_out_bound_and_fee_allowance_cap() {
+        let f = setup();
+        assert_eq!(f.escrow.get_fee_allowance(), DEFAULT_FEE_ALLOWANCE_BPS);
+        let mut below = make_params(&f.env, &f.owner, 60, 1_000_000_000);
+        below.min_out_raw = 496_249;
+        assert!(f.escrow.try_create_intent(&below).is_err());
+        assert!(f.escrow.get_intent(&below.intent_id).is_none());
+
+        let mut at_bound = make_params(&f.env, &f.owner, 61, 1_000_000_000);
+        at_bound.min_out_raw = 496_250;
+        f.escrow.create_intent(&at_bound);
+        assert_eq!(
+            f.escrow.get_intent(&at_bound.intent_id).unwrap().min_out_raw,
+            496_250
+        );
+
+        assert!(f
+            .escrow
+            .try_set_fee_allowance(&(MAX_FEE_ALLOWANCE_BPS + 1))
+            .is_err());
+        assert!(f
+            .escrow
+            .try_set_fee_allowance_bps(&(MAX_FEE_ALLOWANCE_BPS + 1))
+            .is_err());
+        f.escrow.set_fee_allowance_bps(&MAX_FEE_ALLOWANCE_BPS);
+        assert_eq!(f.escrow.get_fee_allowance(), MAX_FEE_ALLOWANCE_BPS);
+        assert_eq!(f.escrow.get_fee_allowance_bps(), MAX_FEE_ALLOWANCE_BPS);
+
+        let mut below_with_fee = make_params(&f.env, &f.owner, 62, 1_000_000_000);
+        below_with_fee.min_out_raw = 492_499;
+        assert!(f.escrow.try_create_intent(&below_with_fee).is_err());
+
+        let mut at_with_fee = make_params(&f.env, &f.owner, 63, 1_000_000_000);
+        at_with_fee.min_out_raw = 492_500;
+        f.escrow.create_intent(&at_with_fee);
+
+        f.escrow.set_fee_allowance(&DEFAULT_FEE_ALLOWANCE_BPS);
+        f.escrow.set_token_registration(
+            &String::from_str(&f.env, "bAAPL"),
+            &String::from_str(&f.env, "base-sepolia"),
+            &b32(&f.env, 0x22),
+            &18,
+        );
+        let mut below_18 = make_params(&f.env, &f.owner, 64, 1_000_000_000);
+        below_18.min_out_raw = 496_250_000_000_000_000 - 1;
+        assert!(f.escrow.try_create_intent(&below_18).is_err());
+        let mut at_18 = make_params(&f.env, &f.owner, 65, 1_000_000_000);
+        at_18.min_out_raw = 496_250_000_000_000_000;
+        f.escrow.create_intent(&at_18);
+        assert_eq!(
+            f.escrow.get_intent(&at_18.intent_id).unwrap().min_out_raw,
+            496_250_000_000_000_000
         );
     }
 
@@ -1928,7 +2057,8 @@ mod tests {
         assert_eq!(unchanged.dest_token, b32(&f.env, 0x22));
         assert_eq!(unchanged.dest_token_decimals, 6);
 
-        let params2 = make_params(&f.env, &f.owner, 44, 1_000_000_000);
+        let mut params2 = make_params(&f.env, &f.owner, 44, 1_000_000_000);
+        params2.min_out_raw = 496_250_000_000_000_000;
         let id2 = params2.intent_id.clone();
         f.escrow.create_intent(&params2);
         let after = f.escrow.get_intent(&id2).unwrap();
@@ -1952,13 +2082,13 @@ mod tests {
         f.escrow.select_solver_and_dispatch(
             &id2,
             &String::from_str(&f.env, "solver-alpha"),
-            &1_050_000,
+            &1_050_000_000_000_000_000,
             &b32(&f.env, 0x44),
         );
 
         let mut wrong_token = valid_gear_a_proof(&f.env, &id2);
         wrong_token.amount_in_6d = 100_000_000;
-        wrong_token.amount_out_raw = 1_050_000;
+        wrong_token.amount_out_raw = 1_050_000_000_000_000_000;
         let wrong_payload = encode_fill_proof(&f.env, &wrong_token).unwrap();
         assert!(f.escrow.try_settle_intent(&wrong_payload).is_err());
         assert_eq!(

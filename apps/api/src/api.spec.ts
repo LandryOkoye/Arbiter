@@ -1,6 +1,7 @@
 import { Keypair } from "@stellar/stellar-sdk";
 import { validate } from "class-validator";
 import { createHash } from "node:crypto";
+import { getAssetConfig, normalize7ToDecimals } from "@arbiter/config";
 import { computeTermsHash, evmAddressToBytes32 } from "@arbiter/types";
 import { describe, expect, it, vi } from "vitest";
 import { verifyStellarMessageSignature } from "./auth/auth.module";
@@ -13,6 +14,7 @@ import {
   IntentsService,
 } from "./intents/intents.module";
 import {
+  encodeNavSnapshotPayload,
   getNavOraclePublicKeyHex,
   signNavSnapshot,
   verifySignedNavSnapshot,
@@ -20,6 +22,11 @@ import {
 import { SolversService } from "./solvers/solvers.module";
 import type { PrismaService } from "./prisma/prisma.module";
 import type { SagaStreamGateway } from "./realtime/realtime.module";
+
+const TEST_NAV_ORACLE_SECRET = "SBBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEE5BQ";
+const TEST_NAV_ORACLE_PUBLIC_KEY = "GAQVF6GRTN4R2JCFGJBOCXZOVNWLPT72PNVF5UYAS6LA4BUYQHNRET46";
+const TEST_NAV_ORACLE_PUBLIC_KEY_HEX = "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12";
+process.env.NAV_ORACLE_SECRET = TEST_NAV_ORACLE_SECRET;
 
 describe("PolicyService.evaluateAgainstPolicy", () => {
   const policySvc = new PolicyService({} as PrismaService, {} as never, {} as AuthService);
@@ -97,6 +104,38 @@ describe("PolicyService.evaluateAgainstPolicy", () => {
   });
 });
 
+describe("Signed NAV oracle shared vector", () => {
+  it("matches the Rust vector for payload, public key and signature", () => {
+    const signer = Keypair.fromSecret(TEST_NAV_ORACLE_SECRET);
+    expect(signer.publicKey()).toBe(TEST_NAV_ORACLE_PUBLIC_KEY);
+    expect(Buffer.from(signer.rawPublicKey()).toString("hex")).toBe(TEST_NAV_ORACLE_PUBLIC_KEY_HEX);
+
+    const snapshot = {
+      assetId: "bAAPL",
+      referencePrice7d: "2000000000",
+      spotPrice7d: "2000200000",
+      pegDriftBps: 10,
+      observedAtMs: 1_700_000_000_000,
+      source: "arbiter-nav-oracle",
+    };
+    const payload = encodeNavSnapshotPayload(snapshot);
+    expect(payload.toString("hex")).toBe(
+      "4152424e05624141504c000000000000000000000000773594000000000000000000000000007738a1400000000a000000006553f100",
+    );
+    const signed = signNavSnapshot(snapshot, signer);
+    expect(signed.signature).toBe(
+      "0xf6d6117d03695863962aa8da1f9a148072638f7e2ea986729b950691aa1580dd1625d0979f2a7ff852a8dcf5d8b2e321f0686c3db3b841806a451ac13cc4f802",
+    );
+    expect(signed.oraclePublicKeyHex).toBe(TEST_NAV_ORACLE_PUBLIC_KEY_HEX);
+    expect(
+      verifySignedNavSnapshot(signed, {
+        expectedOraclePublicKey: TEST_NAV_ORACLE_PUBLIC_KEY,
+        expectedOraclePublicKeyHex: TEST_NAV_ORACLE_PUBLIC_KEY_HEX,
+      }),
+    ).toBe(true);
+  });
+});
+
 describe("IntentsService", () => {
   const makeAuth = () =>
     ({
@@ -139,6 +178,38 @@ describe("IntentsService", () => {
     expect(q.assetDecimals).toBe(18);
     expect(BigInt(q.minOutRaw) < BigInt(q.expectedOutRaw)).toBe(true);
     expect(q.routeHash.startsWith("0x")).toBe(true);
+  });
+
+  it("quote minOutRaw satisfies the contract fee-allowance bound", () => {
+    const q = service.computeBenchmarkQuote({
+      owner: "GOWNER",
+      assetId: "bAAPL",
+      destChain: "base-sepolia",
+      amountIn7d: "2000000000",
+      maxSlippageBps: 50,
+    });
+    const asset = getAssetConfig("bAAPL")!;
+    const expectedOut7d =
+      (BigInt(baseDto.amountIn7d) * 10_000_000n) / BigInt(q.navSnapshot.referencePrice7d);
+    const expectedOutRaw = normalize7ToDecimals(expectedOut7d, asset.decimals);
+    const feeAllowanceBps = 25n;
+    const contractBound =
+      (expectedOutRaw * (10_000n - BigInt(baseDto.maxSlippageBps) - feeAllowanceBps)) / 10_000n;
+    expect(BigInt(q.minOutRaw)).toBeGreaterThanOrEqual(contractBound);
+
+    for (const amountIn7d of ["1000", "1000000", "2000000000"]) {
+      const small = service.computeBenchmarkQuote({
+        owner: "GOWNER",
+        assetId: "bAAPL",
+        destChain: "base-sepolia",
+        amountIn7d,
+        maxSlippageBps: 0,
+      });
+      const grossExpectedOut7d = (BigInt(amountIn7d) * 10_000_000n) / BigInt(small.navSnapshot.referencePrice7d);
+      const grossExpectedOutRaw = normalize7ToDecimals(grossExpectedOut7d, asset.decimals);
+      const smallBound = (grossExpectedOutRaw * (10_000n - feeAllowanceBps)) / 10_000n;
+      expect(BigInt(small.minOutRaw)).toBeGreaterThanOrEqual(smallBound);
+    }
   });
 
   it("returns a verifiable signed NAV snapshot and rejects tampering/staleness", () => {
