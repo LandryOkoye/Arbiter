@@ -1,6 +1,7 @@
 import { Keypair } from "@stellar/stellar-sdk";
 import { validate } from "class-validator";
 import { createHash } from "node:crypto";
+import { computeTermsHash, evmAddressToBytes32 } from "@arbiter/types";
 import { describe, expect, it, vi } from "vitest";
 import { verifyStellarMessageSignature } from "./auth/auth.module";
 import { AuthService } from "./auth/auth.module";
@@ -77,6 +78,15 @@ describe("IntentsService", () => {
     );
   const service = makeService();
 
+  const baseDto = {
+    ownerAddress: "GOWNER",
+    destChain: "base-sepolia",
+    destRecipient: "0x000000000000000000000000000000000000dEaD",
+    assetId: "bAAPL",
+    amountIn7d: "2000000000",
+    maxSlippageBps: 50,
+  };
+
   it("computes benchmark route using Circle CCTP + Axelar GMP", () => {
     const q = service.computeBenchmarkQuote({
       owner: "GOWNER",
@@ -93,16 +103,9 @@ describe("IntentsService", () => {
 
   it("rejects amountIn7d not divisible by 10 before storing an intent", async () => {
     const prisma = { $transaction: vi.fn() } as unknown as PrismaService;
-    const service = new IntentsService(prisma, {} as SagaStreamGateway);
+    const svc = new IntentsService(prisma, {} as SagaStreamGateway, makeAuth(), makePolicy());
     await expect(
-      service.createIntent("token", {
-        ownerAddress: "GOWNER",
-        destChain: "base-sepolia",
-        destRecipient: "0x000000000000000000000000000000000000dEaD",
-        assetId: "bAAPL",
-        amountIn7d: "2000000001",
-        maxSlippageBps: 50,
-      }),
+      svc.createIntent("token", { ...baseDto, amountIn7d: "2000000001" }),
     ).rejects.toThrow("amountIn7d must be divisible by 10");
     expect(prisma.$transaction).not.toHaveBeenCalled();
   });
@@ -118,34 +121,25 @@ describe("IntentsService", () => {
     expect(service.canTransition("INTENT_CREATED", "SETTLED")).toBe(false);
   });
 
-  it("stores fill and refund deadlines with default 6-hour grace", async () => {
-    const prisma = {
+  function makeTxPrisma() {
+    return {
       $transaction: vi.fn(async (fn: any) => {
         const tx = {
-          intent: {
-            create: vi.fn(async (data: any) => ({
-              ...data.data,
-            })),
-          },
+          intent: { create: vi.fn(async (data: any) => ({ ...data.data })) },
           intentEvent: { create: vi.fn(async (d: any) => d) },
           railJob: { create: vi.fn(async (d: any) => d) },
         };
         return fn(tx);
       }),
     } as unknown as PrismaService;
-    const stream = { emitSagaUpdate: vi.fn() } as unknown as SagaStreamGateway;
-    const service = new IntentsService(prisma, stream);
+  }
 
-    const intent = await service.createIntent("token", {
-      ownerAddress: "GOWNER",
-      destChain: "base-sepolia",
-      destRecipient: "0x000000000000000000000000000000000000dEaD",
-      assetId: "bAAPL",
-      amountIn7d: "2000000000",
-      maxSlippageBps: 50,
-      ttlSec: 300,
-      auctionDurationSec: 30,
-    });
+  it("stores fill and refund deadlines with default 6-hour grace", async () => {
+    const prisma = makeTxPrisma();
+    const stream = { emitSagaUpdate: vi.fn() } as unknown as SagaStreamGateway;
+    const svc = new IntentsService(prisma, stream, makeAuth(), makePolicy());
+
+    const intent = await svc.createIntent("token", { ...baseDto, ttlSec: 300, auctionDurationSec: 30 });
 
     expect(intent.fillDeadlineMs - intent.refundDeadlineMs).toBe(-21_600_000n);
     expect(intent.fillDeadlineMs).toBeGreaterThan(BigInt(Date.now() - 1_000));
@@ -154,28 +148,11 @@ describe("IntentsService", () => {
   it("uses overridden REFUND_GRACE_SEC when creating an intent", async () => {
     vi.stubEnv("REFUND_GRACE_SEC", "900");
     try {
-      const prisma = {
-        $transaction: vi.fn(async (fn: any) => {
-          const tx = {
-            intent: { create: vi.fn(async (data: any) => ({ ...data.data })) },
-            intentEvent: { create: vi.fn(async (d: any) => d) },
-            railJob: { create: vi.fn(async (d: any) => d) },
-          };
-          return fn(tx);
-        }),
-      } as unknown as PrismaService;
+      const prisma = makeTxPrisma();
       const stream = { emitSagaUpdate: vi.fn() } as unknown as SagaStreamGateway;
-      const service = new IntentsService(prisma, stream);
+      const svc = new IntentsService(prisma, stream, makeAuth(), makePolicy());
 
-      const intent = await service.createIntent("token", {
-        ownerAddress: "GOWNER",
-        destChain: "base-sepolia",
-        destRecipient: "0x000000000000000000000000000000000000dEaD",
-        assetId: "bAAPL",
-        amountIn7d: "2000000000",
-        maxSlippageBps: 50,
-        ttlSec: 300,
-      });
+      const intent = await svc.createIntent("token", { ...baseDto, ttlSec: 300 });
 
       expect(intent.refundDeadlineMs - intent.fillDeadlineMs).toBe(900_000n);
     } finally {
@@ -186,27 +163,11 @@ describe("IntentsService", () => {
   it("treats blank REFUND_GRACE_SEC as unset when creating an intent", async () => {
     vi.stubEnv("REFUND_GRACE_SEC", "");
     try {
-      const prisma = {
-        $transaction: vi.fn(async (fn: any) => {
-          const tx = {
-            intent: { create: vi.fn(async (data: any) => ({ ...data.data })) },
-            intentEvent: { create: vi.fn(async (d: any) => d) },
-            railJob: { create: vi.fn(async (d: any) => d) },
-          };
-          return fn(tx);
-        }),
-      } as unknown as PrismaService;
+      const prisma = makeTxPrisma();
       const stream = { emitSagaUpdate: vi.fn() } as unknown as SagaStreamGateway;
-      const service = new IntentsService(prisma, stream);
+      const svc = new IntentsService(prisma, stream, makeAuth(), makePolicy());
 
-      const intent = await service.createIntent("token", {
-        ownerAddress: "GOWNER",
-        destChain: "base-sepolia",
-        destRecipient: "0x000000000000000000000000000000000000dEaD",
-        assetId: "bAAPL",
-        amountIn7d: "2000000000",
-        maxSlippageBps: 50,
-      });
+      const intent = await svc.createIntent("token", baseDto);
 
       expect(intent.refundDeadlineMs - intent.fillDeadlineMs).toBe(21_600_000n);
     } finally {
@@ -217,60 +178,35 @@ describe("IntentsService", () => {
   it("rejects ttlSec and auctionDurationSec outside contract bounds", async () => {
     const prisma = { $transaction: vi.fn() } as unknown as PrismaService;
     const stream = { emitSagaUpdate: vi.fn() } as unknown as SagaStreamGateway;
-    const service = new IntentsService(prisma, stream);
-    const base = {
-      ownerAddress: "GOWNER",
-      destChain: "base-sepolia",
-      destRecipient: "0x000000000000000000000000000000000000dEaD",
-      assetId: "bAAPL",
-      amountIn7d: "2000000000",
-      maxSlippageBps: 50,
-    };
+    const svc = new IntentsService(prisma, stream, makeAuth(), makePolicy());
 
-    await expect(service.createIntent("token", { ...base, ttlSec: 0 })).rejects.toThrow(/ttlSec/);
-    await expect(service.createIntent("token", { ...base, ttlSec: -1 })).rejects.toThrow(/ttlSec/);
-    await expect(service.createIntent("token", { ...base, ttlSec: 86_401 })).rejects.toThrow(/ttlSec/);
+    await expect(svc.createIntent("token", { ...baseDto, ttlSec: 0 })).rejects.toThrow(/ttlSec/);
+    await expect(svc.createIntent("token", { ...baseDto, ttlSec: -1 })).rejects.toThrow(/ttlSec/);
+    await expect(svc.createIntent("token", { ...baseDto, ttlSec: 86_401 })).rejects.toThrow(/ttlSec/);
     await expect(
-      service.createIntent("token", { ...base, ttlSec: 300, auctionDurationSec: -1 }),
+      svc.createIntent("token", { ...baseDto, ttlSec: 300, auctionDurationSec: -1 }),
     ).rejects.toThrow(/auctionDurationSec/);
     await expect(
-      service.createIntent("token", { ...base, ttlSec: 300, auctionDurationSec: 301 }),
+      svc.createIntent("token", { ...baseDto, ttlSec: 300, auctionDurationSec: 301 }),
     ).rejects.toThrow(/auctionDurationSec/);
     expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 
   it("accepts ttlSec and auctionDurationSec at their boundaries", async () => {
-    const prisma = {
-      $transaction: vi.fn(async (fn: any) => {
-        const tx = {
-          intent: { create: vi.fn(async (data: any) => ({ ...data.data })) },
-          intentEvent: { create: vi.fn(async (d: any) => d) },
-          railJob: { create: vi.fn(async (d: any) => d) },
-        };
-        return fn(tx);
-      }),
-    } as unknown as PrismaService;
+    const prisma = makeTxPrisma();
     const stream = { emitSagaUpdate: vi.fn() } as unknown as SagaStreamGateway;
-    const service = new IntentsService(prisma, stream);
-    const base = {
-      ownerAddress: "GOWNER",
-      destChain: "base-sepolia",
-      destRecipient: "0x000000000000000000000000000000000000dEaD",
-      assetId: "bAAPL",
-      amountIn7d: "2000000000",
-      maxSlippageBps: 50,
-    };
+    const svc = new IntentsService(prisma, stream, makeAuth(), makePolicy());
 
-    const atMax = await service.createIntent("token", {
-      ...base,
+    const atMax = await svc.createIntent("token", {
+      ...baseDto,
       ttlSec: 86_400,
       auctionDurationSec: 86_400,
     });
     expect(atMax.fillDeadlineMs - atMax.createdAtMs).toBe(86_400_000n);
     expect(atMax.auctionDeadlineMs - atMax.createdAtMs).toBe(86_400_000n);
 
-    const zeroAuction = await service.createIntent("token", {
-      ...base,
+    const zeroAuction = await svc.createIntent("token", {
+      ...baseDto,
       ttlSec: 300,
       auctionDurationSec: 0,
     });
@@ -305,104 +241,77 @@ describe("IntentsService", () => {
   });
 
   it("rejects unauthenticated intent creation", async () => {
-    const dto = {
-      ownerAddress: "GOWNER",
-      destChain: "base-sepolia",
-      destRecipient: "0x000000000000000000000000000000000000dEaD",
-      assetId: "bAAPL",
-      amountIn7d: "2000000000",
-      maxSlippageBps: 50,
-    };
-    await expect(service.createIntent(undefined, dto)).rejects.toThrow(/authorization/);
+    await expect(service.createIntent(undefined, baseDto)).rejects.toThrow(/authorization/);
   });
 
   it("rejects wrong owner intent creation", async () => {
     service.auth.verifyToken.mockResolvedValueOnce({ address: "GOTHER" });
-    const dto = {
-      ownerAddress: "GOWNER",
-      destChain: "base-sepolia",
-      destRecipient: "0x000000000000000000000000000000000000dEaD",
-      assetId: "bAAPL",
-      amountIn7d: "2000000000",
-      maxSlippageBps: 50,
-    };
-    await expect(service.createIntent("token", dto)).rejects.toThrow(/themselves/);
+    await expect(service.createIntent("token", baseDto)).rejects.toThrow(/themselves/);
   });
 
-  it("rejects HITL creation without terms hash", async () => {
-    const hitlPrisma = {
-      hitlTermsApproval: {
-        findFirst: vi.fn(async () => null),
-        update: vi.fn(async () => ({})),
-      },
+  function hitlPrisma(updateCount: number) {
+    return {
+      $transaction: vi.fn(async (fn: any) => {
+        const tx = {
+          intent: { create: vi.fn(async (data: any) => ({ ...data.data })) },
+          intentEvent: { create: vi.fn(async (d: any) => d) },
+          railJob: { create: vi.fn(async (d: any) => d) },
+          hitlTermsApproval: {
+            updateMany: vi.fn(async () => ({ count: updateCount })),
+          },
+        };
+        return fn(tx);
+      }),
     } as unknown as PrismaService;
-    const hitlSvc = new IntentsService(
-      hitlPrisma,
-      {} as SagaStreamGateway,
-      makeAuth(),
-      { getPolicy: vi.fn(async () => ({ hitlThreshold7d: "2000000000" })) } as unknown as PolicyService,
-    );
-    const dto = {
-      ownerAddress: "GOWNER",
-      destChain: "base-sepolia",
-      destRecipient: "0x000000000000000000000000000000000000dEaD",
-      assetId: "bAAPL",
-      amountIn7d: "2000000000",
-      maxSlippageBps: 50,
-    };
-    await expect(hitlSvc.createIntent("token", dto)).rejects.toThrow(/HITL terms hash/);
+  }
+
+  const hitlPolicy = { getPolicy: vi.fn(async () => ({ hitlThreshold7d: "2000000000" })) } as unknown as PolicyService;
+
+  it("rejects HITL creation without a valid approval", async () => {
+    const svc = new IntentsService(hitlPrisma(0), {} as SagaStreamGateway, makeAuth(), hitlPolicy);
+    await expect(svc.createIntent("token", baseDto)).rejects.toThrow(/Invalid or already used HITL approval/);
   });
 
-  it("rejects HITL creation with changed terms hash", async () => {
-    const termsHashA = "0x" + "11".repeat(32);
-    const hitlPrisma = {
-      hitlTermsApproval: {
-        findFirst: vi.fn(async () => null),
-        update: vi.fn(async () => ({})),
-      },
-    } as unknown as PrismaService;
-    const hitlSvc = new IntentsService(
-      hitlPrisma,
-      {} as SagaStreamGateway,
-      makeAuth(),
-      { getPolicy: vi.fn(async () => ({ hitlThreshold7d: "2000000000" })) } as unknown as PolicyService,
-    );
-    const dto = {
-      ownerAddress: "GOWNER",
-      destChain: "base-sepolia",
-      destRecipient: "0x000000000000000000000000000000000000dEaD",
-      assetId: "bAAPL",
-      amountIn7d: "2000000000",
-      maxSlippageBps: 50,
-    };
-    await expect(hitlSvc.createIntent("token", dto)).rejects.toThrow(/HITL terms hash/);
+  it("rejects HITL creation when the amount changes after approval", async () => {
+    // The stored approval is for the original amount; a different amount hashes differently.
+    const svc = new IntentsService(hitlPrisma(0), {} as SagaStreamGateway, makeAuth(), hitlPolicy);
+    await expect(
+      svc.createIntent("token", { ...baseDto, amountIn7d: "3000000000" }),
+    ).rejects.toThrow(/Invalid or already used HITL approval/);
   });
 
   it("rejects reused HITL approval", async () => {
-    const termsHash = "0x" + "33".repeat(32);
-    const hitlPrisma = {
-      hitlTermsApproval: {
-        findFirst: vi.fn(async () => ({ termsHash, ownerAddress: "GOWNER", used: true })),
-        update: vi.fn(async () => ({})),
-      },
-    } as unknown as PrismaService;
-    const hitlSvc = new IntentsService(
-      hitlPrisma,
-      {} as SagaStreamGateway,
-      makeAuth(),
-      { getPolicy: vi.fn(async () => ({ hitlThreshold7d: "2000000000" })) } as unknown as PolicyService,
-    );
-    const dto = {
-      ownerAddress: "GOWNER",
-      destChain: "base-sepolia",
-      destRecipient: "0x000000000000000000000000000000000000dEaD",
-      assetId: "bAAPL",
-      amountIn7d: "2000000000",
-      maxSlippageBps: 50,
-      termsHash,
-    };
-    await expect(hitlSvc.createIntent("token", dto)).rejects.toThrow(/Invalid or already used HITL approval/);
+    const svc = new IntentsService(hitlPrisma(0), {} as SagaStreamGateway, makeAuth(), hitlPolicy);
+    await expect(svc.createIntent("token", baseDto)).rejects.toThrow(/Invalid or already used HITL approval/);
   });
+
+  it("consumes a valid HITL approval atomically with intent creation", async () => {
+    const updateMany = vi.fn(async () => ({ count: 1 }));
+    const prisma = {
+      $transaction: vi.fn(async (fn: any) => {
+        const tx = {
+          intent: { create: vi.fn(async (data: any) => ({ ...data.data })) },
+          intentEvent: { create: vi.fn(async (d: any) => d) },
+          railJob: { create: vi.fn(async (d: any) => d) },
+          hitlTermsApproval: { updateMany },
+        };
+        return fn(tx);
+      }),
+    } as unknown as PrismaService;
+    const stream = { emitSagaUpdate: vi.fn() } as unknown as SagaStreamGateway;
+    const svc = new IntentsService(prisma, stream, makeAuth(), hitlPolicy);
+
+    const intent = await svc.createIntent("token", baseDto);
+    expect(intent.state).toBe("INTENT_CREATED");
+    expect(updateMany).toHaveBeenCalledTimes(1);
+    const [arg] = updateMany.mock.calls[0];
+    expect(arg.where.ownerAddress).toBe("GOWNER");
+    expect(arg.where.used).toBe(false);
+    expect(typeof arg.where.termsHash).toBe("string");
+    expect(arg.where.termsHash.length).toBe(64);
+    expect(arg.data.used).toBe(true);
+  });
+
 
   it("rejects unauthenticated HITL approval", async () => {
     await expect(service.approveHitl("0xintent", undefined, {
@@ -432,7 +341,8 @@ describe("IntentsService", () => {
     } as HitlApproveDto)).rejects.toThrow(/Invalid HITL signature/);
     service.auth.verifyToken.mockImplementation(async () => ({ address: "GOWNER" }));
   });
-});
+  });
+
 
 describe("verifyStellarMessageSignature (Ed25519 + SEP-53)", () => {
   it("accepts raw Ed25519 and SEP-53 Freighter signatures and rejects tampered ones", () => {

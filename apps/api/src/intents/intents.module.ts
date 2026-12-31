@@ -25,13 +25,14 @@ import {
   ValidatorConstraint,
   ValidatorConstraintInterface,
 } from "class-validator";
-import { createHash, createHmac, randomBytes } from "node:crypto";
-import { evmAddressToBytes32 } from "@arbiter/types";
-import { verifyStellarMessageSignature } from "../auth/auth.module";
+import { createHash, randomBytes } from "node:crypto";
+import { computeTermsHash, evmAddressToBytes32 } from "@arbiter/types";
 import { PrismaService } from "../prisma/prisma.module";
 import { SagaStreamGateway } from "../realtime/realtime.module";
 import { MAX_TTL_SEC, resolveRefundGraceSec } from "@arbiter/config";
+import { AuthModule } from "../auth/auth.module";
 import { AuthService } from "../auth/auth.module";
+import { verifyStellarMessageSignature } from "../auth/auth.module";
 import { PolicyService } from "../policy/policy.module";
 
 const VALID_TRANSITIONS: Record<string, string[]> = {
@@ -132,10 +133,6 @@ export class CreateIntentDto {
   @Max(MAX_TTL_SEC)
   ttlSec?: number;
 
-  @ApiPropertyOptional({ example: "0x" + "00".repeat(32) })
-  @IsOptional()
-  @IsString()
-  termsHash?: string;
 }
 
 class HitlApproveDto {
@@ -254,27 +251,6 @@ export class IntentsService {
 
     const ttlSec = dto.ttlSec ?? DEFAULT_TTL_SEC;
     const auctionDurationSec = dto.auctionDurationSec ?? DEFAULT_AUCTION_DURATION_SEC;
-
-    const policy = await this.policy.getPolicy(dto.ownerAddress);
-    const hitlThreshold = policy ? BigInt(policy.hitlThreshold7d) : 0n;
-    const amount = BigInt(dto.amountIn7d);
-    if (hitlThreshold > 0n && amount >= hitlThreshold) {
-      if (!dto.termsHash) {
-        throw new BadRequestException("HITL terms hash is required for this intent");
-      }
-      const approval = await this.prisma.hitlTermsApproval.findFirst({
-        where: { termsHash: dto.termsHash, ownerAddress: dto.ownerAddress },
-      });
-      if (!approval || approval.used) {
-        throw new BadRequestException("Invalid or already used HITL approval");
-      }
-      await this.prisma.hitlTermsApproval.update({
-        where: {
-          termsHash_ownerAddress: { termsHash: dto.termsHash, ownerAddress: dto.ownerAddress },
-        },
-        data: { used: true, usedAtMs: BigInt(Date.now()) },
-      });
-    }
     if (!Number.isInteger(ttlSec) || ttlSec < 1 || ttlSec > MAX_TTL_SEC) {
       throw new BadRequestException(`ttlSec must be an integer between 1 and ${MAX_TTL_SEC}`);
     }
@@ -287,6 +263,11 @@ export class IntentsService {
         "auctionDurationSec must be an integer between 0 and ttlSec",
       );
     }
+
+    const policy = await this.policy.getPolicy(dto.ownerAddress);
+    const hitlThreshold = policy ? BigInt(policy.hitlThreshold7d) : 0n;
+    const amount = BigInt(dto.amountIn7d);
+
     const quote = this.computeBenchmarkQuote({
       owner: dto.ownerAddress,
       assetId: dto.assetId,
@@ -302,15 +283,11 @@ export class IntentsService {
     }
     const now = Date.now();
     const intentId = "0x" + randomBytes(32).toString("hex");
-    // Provisional off-chain estimates only. Confirming create_intent must overwrite both
-    // deadlines from on-chain get_intent, which is the source of truth.
-    const auctionDurationMs = auctionDurationSec * 1000;
-    const ttlMs = ttlSec * 1000;
     const refundGraceMs = resolveRefundGraceSec(process.env.REFUND_GRACE_SEC) * 1000;
-    const fillDeadlineMs = BigInt(now + ttlMs);
+    const fillDeadlineMs = BigInt(now + ttlSec * 1000);
     const refundDeadlineMs = fillDeadlineMs + BigInt(refundGraceMs);
 
-    const intent = await this.prisma.$transaction(async (tx) => {
+    const createRecord = async (tx: any) => {
       const created = await tx.intent.create({
         data: {
           intentId,
@@ -328,7 +305,7 @@ export class IntentsService {
           routeHash: quote.routeHash,
           benchmarkRoute: quote,
           state: "INTENT_CREATED",
-          auctionDeadlineMs: BigInt(now + auctionDurationMs),
+          auctionDeadlineMs: BigInt(now + auctionDurationSec * 1000),
           fillDeadlineMs,
           refundDeadlineMs,
           createdAtMs: BigInt(now),
@@ -347,26 +324,41 @@ export class IntentsService {
       });
       await tx.railJob.create({
         data: {
-          idempotencyKey: `${intentId}:open_auction`,
+          idempotencyKey: "${intentId}:open_auction",
           intentId,
           step: "OPEN_AUCTION",
           payload: { intentId, destChain: dto.destChain, routeHash: quote.routeHash },
         },
       });
       return created;
-    });
+    };
 
-    this.stream.emitSagaUpdate({
-      intentId,
-      ownerAddress: dto.ownerAddress,
-      state: "INTENT_CREATED",
-      step: "INTENT_CREATED",
-      message: "Intent created",
-      timestampMs: now,
-    });
+    if (hitlThreshold > 0n && amount >= hitlThreshold) {
+      const termsHash = computeTermsHash({
+        owner: dto.ownerAddress,
+        assetId: dto.assetId,
+        destChain: dto.destChain,
+        destRecipient: destRecipientBytes32,
+        amountIn7d: dto.amountIn7d,
+        minOutRaw: quote.minOutRaw,
+        ttlSec,
+        auctionDurationSec,
+      });
+      return this.prisma.$transaction(async (tx) => {
+        const updated = await tx.hitlTermsApproval.updateMany({
+          where: { termsHash, ownerAddress: dto.ownerAddress, used: false },
+          data: { used: true, usedAtMs: BigInt(Date.now()) },
+        });
+        if (updated.count === 0) {
+          throw new BadRequestException("Invalid or already used HITL approval");
+        }
+        return createRecord(tx);
+      });
+    }
 
-    return intent;
+    return this.prisma.$transaction(createRecord);
   }
+
 
   listIntents(owner?: string) {
     return this.prisma.intent.findMany({
@@ -465,6 +457,7 @@ export class IntentsController {
 }
 
 @Module({
+  imports: [AuthModule],
   controllers: [IntentsController],
   providers: [IntentsService],
   exports: [IntentsService],

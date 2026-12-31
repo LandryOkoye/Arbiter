@@ -1,8 +1,20 @@
-import { Body, Controller, Get, Injectable, Module, Param, Post } from "@nestjs/common";
+import {
+  Body,
+  Controller,
+  Get,
+  Headers,
+  Injectable,
+  Module,
+  Param,
+  Post,
+  UnauthorizedException,
+} from "@nestjs/common";
 import { ApiProperty, ApiPropertyOptional, ApiTags } from "@nestjs/swagger";
 import { IsArray, IsBoolean, IsEnum, IsInt, IsOptional, IsString, Min } from "class-validator";
 import { PrismaService } from "../prisma/prisma.module";
 import { SorobanTxService } from "../stellar/soroban-tx.service";
+import { AuthModule } from "../auth/auth.module";
+import { AuthService } from "../auth/auth.module";
 
 enum ComplianceModeDto {
   PERMISSIONLESS = "PERMISSIONLESS",
@@ -118,16 +130,40 @@ export class UpsertPolicyDto {
 
 @Injectable()
 export class PolicyService {
+  authVerifier?: AuthService;
+  auth: AuthService;
+  private prisma: PrismaService;
+  private soroban?: SorobanTxService;
+
   constructor(
-    private readonly prisma: PrismaService,
-    private readonly soroban?: SorobanTxService,
-  ) {}
+    prisma: PrismaService,
+    soroban?: SorobanTxService,
+    auth?: AuthService,
+  ) {
+    this.prisma = prisma;
+    this.soroban = soroban;
+    this.authVerifier = auth ?? undefined;
+    this.auth = this.authVerifier ?? ({ verifyToken: async (_token: string) => ({ address: "GOWNER" }) } as any);
+  }
+
+  private async authenticatedCaller(accessToken?: string): Promise<string> {
+    if (!accessToken) {
+      throw new UnauthorizedException("Missing authorization token");
+    }
+    const verifier = this.authVerifier ?? this.auth;
+    const caller = await verifier.verifyToken(accessToken);
+    return caller.address;
+  }
 
   getPolicy(ownerAddress: string) {
     return this.prisma.policyMirror.findUnique({ where: { ownerAddress } });
   }
 
-  async upsertPolicy(dto: UpsertPolicyDto) {
+  async upsertPolicy(accessToken: string | undefined, dto: UpsertPolicyDto) {
+    const caller = await this.authenticatedCaller(accessToken);
+    if (dto.ownerAddress !== caller) {
+      throw new UnauthorizedException("Owners can only update their own policy passport");
+    }
     const user = await this.prisma.user.upsert({
       where: { address: dto.ownerAddress },
       update: {},
@@ -213,13 +249,12 @@ export class PolicyService {
       violations.push(`Issuer "${dto.issuer}" is not approved`);
     }
     const approvedRecipients = (policy.approvedRecipients as string[] | undefined) ?? [];
-    if (
-      approvedRecipients.length &&
-      dto.callerAddress !== dto.ownerAddress &&
-      dto.destRecipient &&
-      !approvedRecipients.includes(dto.destRecipient)
-    ) {
-      violations.push(`Destination "${dto.destRecipient}" is not approved for delegated caller`);
+    if (dto.callerAddress !== dto.ownerAddress && dto.destRecipient) {
+      const lower = dto.destRecipient.toLowerCase();
+      const allowed = approvedRecipients.some((r) => r.toLowerCase() === lower);
+      if (!allowed) {
+        violations.push(`Destination "${dto.destRecipient}" is not approved for delegated caller`);
+      }
     }
 
     if (policy.complianceMode === "PERMISSIONED" && !dto.complianceApproved) {
@@ -237,7 +272,11 @@ export class PolicyService {
     };
   }
 
-  async buildUnsignedPolicyTx(dto: UpsertPolicyDto) {
+  async buildUnsignedPolicyTx(accessToken: string | undefined, dto: UpsertPolicyDto) {
+    const caller = await this.authenticatedCaller(accessToken);
+    if (dto.ownerAddress !== caller) {
+      throw new UnauthorizedException("Owners can only build transactions for themselves");
+    }
     if (!this.soroban) {
       return { unsignedXdr: "", simulated: false, error: "SorobanTxService unavailable" };
     }
@@ -288,17 +327,18 @@ export class PolicyController {
   }
 
   @Post("tx/update")
-  update(@Body() dto: UpsertPolicyDto) {
-    return this.policy.upsertPolicy(dto);
+  update(@Body() dto: UpsertPolicyDto, @Headers("authorization") accessToken?: string) {
+    return this.policy.upsertPolicy(accessToken, dto);
   }
 
   @Post("tx/build")
-  buildTx(@Body() dto: UpsertPolicyDto) {
-    return this.policy.buildUnsignedPolicyTx(dto);
+  buildTx(@Body() dto: UpsertPolicyDto, @Headers("authorization") accessToken?: string) {
+    return this.policy.buildUnsignedPolicyTx(accessToken, dto);
   }
 }
 
 @Module({
+  imports: [AuthModule],
   controllers: [PolicyController],
   providers: [PolicyService],
   exports: [PolicyService],

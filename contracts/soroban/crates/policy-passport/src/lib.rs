@@ -42,7 +42,7 @@ pub enum PolicyDataKey {
     Exposure(Address, String),
     DailyVol(Address),
     DelegatedAgent(Address, Address), // (owner, agent) -> expires_at_sec
-    HitlApproval(BytesN<32>),         // Temporary: intent_id -> approved bool
+    HitlApproval(Address, BytesN<32>), // Temporary: (owner, intent_id) -> terms hash
 }
 
 #[contractevent]
@@ -142,6 +142,7 @@ impl PolicyPassportContract {
     }
 
     /// Owner signs off on a specific intent terms hash. Stored temporarily and consumed once.
+    /// Keyed by (owner, intent_id) so an approval from any other address never counts.
     pub fn approve_hitl(
         env: Env,
         owner: Address,
@@ -149,7 +150,7 @@ impl PolicyPassportContract {
         terms_hash: BytesN<32>,
     ) -> Result<(), ArbiterError> {
         owner.require_auth();
-        let key = PolicyDataKey::HitlApproval(intent_id.clone());
+        let key = PolicyDataKey::HitlApproval(owner.clone(), intent_id.clone());
         if env.storage().temporary().has(&key) {
             return Err(ArbiterError::HitlAlreadyUsed);
         }
@@ -163,23 +164,36 @@ impl PolicyPassportContract {
         Ok(())
     }
 
-    /// Read-only check that a HITL approval exists for the exact terms hash and has not been consumed.
-    pub fn is_hitl_approved(env: Env, _owner: Address, intent_id: BytesN<32>, terms_hash: BytesN<32>) -> bool {
-        let key = PolicyDataKey::HitlApproval(intent_id);
+    /// Read-only check that a HITL approval exists for the exact (owner, intent_id) and terms hash,
+    /// and has not been consumed.
+    pub fn is_hitl_approved(
+        env: Env,
+        owner: Address,
+        intent_id: BytesN<32>,
+        terms_hash: BytesN<32>,
+    ) -> bool {
+        let key = PolicyDataKey::HitlApproval(owner.clone(), intent_id.clone());
         match env.storage().temporary().get::<_, HitlRecord>(&key) {
             Some(record) => record.terms_hash == terms_hash,
             None => false,
         }
     }
 
-    /// Consume a HITL approval once. Returns `HitlNotApproved` if missing or terms hash mismatch.
+    /// Consume a HITL approval once. Requires the coordinator's auth. Returns `HitlNotApproved`
+    /// if missing or terms hash mismatch.
     pub fn consume_hitl(
         env: Env,
-        _owner: Address,
+        owner: Address,
         intent_id: BytesN<32>,
         terms_hash: BytesN<32>,
     ) -> Result<(), ArbiterError> {
-        let key = PolicyDataKey::HitlApproval(intent_id);
+        let coordinator: Address = env
+            .storage()
+            .instance()
+            .get(&PolicyDataKey::Coordinator)
+            .ok_or(ArbiterError::NotInitialized)?;
+        coordinator.require_auth();
+        let key = PolicyDataKey::HitlApproval(owner.clone(), intent_id.clone());
         let record = env
             .storage()
             .temporary()
@@ -614,5 +628,55 @@ mod tests {
         let r_comp = client.validate_intent(&owner, &bot, &intent_id, &summary, &nav);
         assert!(!r_comp.allowed);
         assert_eq!(r_comp.error_code, ArbiterError::ComplianceBlocked as u32);
+    }
+
+    #[test]
+    fn test_hitl_keyed_by_owner_and_intent() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let id = env.register(PolicyPassportContract, ());
+        let client = PolicyPassportContractClient::new(&env, &id);
+
+        let admin = Address::generate(&env);
+        let coordinator = Address::generate(&env);
+        let owner_a = Address::generate(&env);
+        let owner_b = Address::generate(&env);
+
+        client.init(&admin, &coordinator);
+        client.set_policy(
+            &owner_a,
+            &PolicyConfig {
+                owner: owner_a.clone(),
+                max_exposure_per_asset_7d: 10_000_000_000,
+                max_trade_size_7d: 5_000_000_000,
+                daily_volume_cap_7d: 8_000_000_000,
+                max_slippage_bps: 100,
+                max_peg_drift_bps: 50,
+                max_oracle_age_sec: 300,
+                hitl_threshold_7d: 2_000_000_000,
+                approved_venues: vec![&env, String::from_str(&env, "uniswap-v3")],
+                approved_issuers: vec![&env, String::from_str(&env, "backed")],
+                approved_chains: vec![&env, String::from_str(&env, "base-sepolia")],
+                approved_recipients: vec![&env],
+                compliance_mode: ComplianceMode::Permissionless,
+                paused: false,
+                updated_at_sec: 0,
+            },
+        );
+
+        let intent_id = BytesN::from_array(&env, &[7u8; 32]);
+        let terms_hash = BytesN::from_array(&env, &[8u8; 32]);
+
+        // Owner A approves for intent X.
+        client.approve_hitl(&owner_a, &intent_id, &terms_hash);
+        assert!(client.is_hitl_approved(&owner_a, &intent_id, &terms_hash));
+
+        // Owner B's key for the same intent does not count (keyed by owner + intent_id).
+        assert!(!client.is_hitl_approved(&owner_b, &intent_id, &terms_hash));
+
+        // Consume with owner A's key works (coordinator auth is enforced by the contract).
+        client.consume_hitl(&owner_a, &intent_id, &terms_hash);
+        assert!(!client.is_hitl_approved(&owner_a, &intent_id, &terms_hash));
     }
 }

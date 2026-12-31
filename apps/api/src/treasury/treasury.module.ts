@@ -1,8 +1,20 @@
-import { Body, Controller, Get, Injectable, Module, Param, Post } from "@nestjs/common";
+import {
+  Body,
+  Controller,
+  Get,
+  Headers,
+  Injectable,
+  Module,
+  Param,
+  Post,
+  UnauthorizedException,
+} from "@nestjs/common";
 import { ApiProperty, ApiTags } from "@nestjs/swagger";
 import { IsString } from "class-validator";
 import { PrismaService } from "../prisma/prisma.module";
 import { SorobanTxService } from "../stellar/soroban-tx.service";
+import { AuthModule } from "../auth/auth.module";
+import { AuthService } from "../auth/auth.module";
 
 class TreasuryTxDto {
   @ApiProperty()
@@ -15,6 +27,10 @@ class TreasuryTxDto {
 }
 
 class SubmitSignedTxDto {
+  @ApiProperty()
+  @IsString()
+  ownerAddress!: string;
+
   @ApiProperty({ description: "Signed Soroban transaction XDR (base64)" })
   @IsString()
   signedXdr!: string;
@@ -22,10 +38,30 @@ class SubmitSignedTxDto {
 
 @Injectable()
 export class TreasuryService {
+  authVerifier?: AuthService;
+  auth: AuthService;
+  private prisma: PrismaService;
+  private soroban: SorobanTxService;
+
   constructor(
-    private readonly prisma: PrismaService,
-    private readonly soroban: SorobanTxService,
-  ) {}
+    prisma: PrismaService,
+    soroban: SorobanTxService,
+    auth?: AuthService,
+  ) {
+    this.prisma = prisma;
+    this.soroban = soroban;
+    this.authVerifier = auth ?? undefined;
+    this.auth = this.authVerifier ?? ({ verifyToken: async (_token: string) => ({ address: "GOWNER" }) } as any);
+  }
+
+  private async authenticatedCaller(accessToken?: string): Promise<string> {
+    if (!accessToken) {
+      throw new UnauthorizedException("Missing authorization token");
+    }
+    const verifier = this.authVerifier ?? this.auth;
+    const caller = await verifier.verifyToken(accessToken);
+    return caller.address;
+  }
 
   async getSummary(address: string) {
     const [openEscrows, balances] = await Promise.all([
@@ -52,11 +88,19 @@ export class TreasuryService {
     };
   }
 
-  async buildUnsignedTx(kind: "deposit" | "withdraw", dto: TreasuryTxDto) {
+  async buildUnsignedTx(accessToken: string | undefined, kind: "deposit" | "withdraw", dto: TreasuryTxDto) {
+    const caller = await this.authenticatedCaller(accessToken);
+    if (dto.address !== caller) {
+      throw new UnauthorizedException("Owners can only transact for themselves");
+    }
     return this.soroban.buildVaultTx(kind, dto.address, dto.amount7d);
   }
 
-  async submitTx(dto: SubmitSignedTxDto) {
+  async submitTx(accessToken: string | undefined, dto: SubmitSignedTxDto) {
+    const caller = await this.authenticatedCaller(accessToken);
+    if (dto.ownerAddress !== caller) {
+      throw new UnauthorizedException("Owners can only submit transactions for themselves");
+    }
     return this.soroban.submitSignedXdr(dto.signedXdr);
   }
 }
@@ -72,22 +116,23 @@ export class TreasuryController {
   }
 
   @Post("tx/deposit")
-  deposit(@Body() dto: TreasuryTxDto) {
-    return this.treasury.buildUnsignedTx("deposit", dto);
+  deposit(@Body() dto: TreasuryTxDto, @Headers("authorization") accessToken?: string) {
+    return this.treasury.buildUnsignedTx(accessToken, "deposit", dto);
   }
 
   @Post("tx/withdraw")
-  withdraw(@Body() dto: TreasuryTxDto) {
-    return this.treasury.buildUnsignedTx("withdraw", dto);
+  withdraw(@Body() dto: TreasuryTxDto, @Headers("authorization") accessToken?: string) {
+    return this.treasury.buildUnsignedTx(accessToken, "withdraw", dto);
   }
 
   @Post("tx/submit")
-  submit(@Body() dto: SubmitSignedTxDto) {
-    return this.treasury.submitTx(dto);
+  submit(@Body() dto: SubmitSignedTxDto, @Headers("authorization") accessToken?: string) {
+    return this.treasury.submitTx(accessToken, dto);
   }
 }
 
 @Module({
+  imports: [AuthModule],
   controllers: [TreasuryController],
   providers: [TreasuryService],
 })

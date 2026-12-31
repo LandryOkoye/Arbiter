@@ -1,6 +1,7 @@
 "use client";
 
 import type { SagaState } from "@arbiter/types";
+import { computeTermsHash } from "@arbiter/types";
 import { ProvenanceBadge, RiskCheckCard, SagaStepper, StrKeyBadge } from "@arbiter/ui";
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
@@ -114,6 +115,7 @@ export default function TerminalPage() {
   const [running, setRunning] = useState(false);
   const [submitNote, setSubmitNote] = useState<string | null>(null);
   const [destRecipient, setDestRecipient] = useState("");
+  const [hitlSignature, setHitlSignature] = useState("");
 
   const [flowMetric, setFlowMetric] = useState<FlowMetricKey>("NOTIONAL");
   const [flowRange, setFlowRange] = useState<FlowRangeKey>("WEEKLY");
@@ -218,11 +220,46 @@ export default function TerminalPage() {
     if (!allowed || running) return;
     setSubmitNote(null);
 
+    const headers: Record<string, string> = {};
+    if (wallet.accessToken) {
+      headers["Authorization"] = `Bearer ${wallet.accessToken}`;
+    }
+
     if (wallet.apiOnline && wallet.address) {
       setRunning(true);
       try {
+        const termsHash = computeTermsHash({
+          owner: wallet.address,
+          assetId: asset,
+          destChain: "base-sepolia",
+          destRecipient,
+          amountIn7d: String(Math.round(amountNum * 1e7)),
+          minOutRaw: "1000000",
+          ttlSec: 300,
+          auctionDurationSec: 30,
+        });
+
+        if (requiresHitl && !hitlSignature) {
+          setSubmitNote("HITL approval required. Please sign the terms hash.");
+          setRunning(false);
+          return;
+        }
+
+        if (requiresHitl) {
+          await apiFetch<{ termsHash: string }>("/v1/intents/0xplaceholder/hitl-approve", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...headers },
+            body: JSON.stringify({
+              ownerAddress: wallet.address,
+              signature: hitlSignature,
+              termsHash,
+            }),
+          });
+        }
+
         const created = await apiFetch<{ intentId: string; state: SagaState }>("/v1/intents", {
           method: "POST",
+          headers: { "Content-Type": "application/json", ...headers },
           body: JSON.stringify({
             ownerAddress: wallet.address,
             destChain: "base-sepolia",
@@ -288,8 +325,8 @@ export default function TerminalPage() {
             </button>
           </div>
           <div className="t-toolbar-meta mono">
-            <span className="t-status-dot ok" />
-            <span>P30 · Two-gear router</span>
+            <span className="t-status-dot warn" />
+            <span>P30 · Two-gear router · Demo data</span>
           </div>
         </div>
 
@@ -499,6 +536,18 @@ export default function TerminalPage() {
                       placeholder="0x..."
                     />
                   </div>
+                  {requiresHitl && (
+                    <div className="field">
+                      <label htmlFor="hitl-signature-input">HITL signature (sign terms hash)</label>
+                      <input
+                        id="hitl-signature-input"
+                        className="input mono"
+                        value={hitlSignature}
+                        onChange={(e) => setHitlSignature(e.target.value)}
+                        placeholder="0x..."
+                      />
+                    </div>
+                  )}
                 </div>
               <div className="field" style={{ marginBottom: 0 }}>
                 <label htmlFor="gear-select">Execution gear</label>

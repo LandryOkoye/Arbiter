@@ -3,6 +3,7 @@ import {
   bytes32ToEvmAddress,
   canTransitionSaga,
   classifyStellarAddress,
+  computeTermsHash,
   evmAddressToBytes32,
   isValidEvmAddress,
   isValidStellarAddress,
@@ -51,5 +52,42 @@ describe("canTransitionSaga", () => {
     expect(canTransitionSaga("INTENT_CREATED", "SETTLED")).toBe(false);
     expect(canTransitionSaga("SETTLED", "REFUNDED")).toBe(false);
     expect(canTransitionSaga("REFUNDED", "LEG_DISPATCHED")).toBe(false);
+  });
+});
+
+describe("computeTermsHash", () => {
+  it("matches the Soroban contract shared vector", () => {
+    const hash = computeTermsHash({
+      owner: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      assetId: "bAAPL",
+      destChain: "base-sepolia",
+      destRecipient: "0x0000000000000000000000003333333333333333333333333333333333333333",
+      amountIn7d: "2000000000",
+      minOutRaw: "1000000",
+      ttlSec: 300,
+      auctionDurationSec: 30,
+    });
+    expect(hash).toBe(
+      "70834e5f4cf4cf114504e28400b189150dce2797ce9c1ea60c6d68e90e6a12f0",
+    );
+  });
+
+  it("produces a different hash when any term changes", () => {
+    const base = {
+      owner: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      assetId: "bAAPL",
+      destChain: "base-sepolia",
+      destRecipient: "0x0000000000000000000000003333333333333333333333333333333333333333",
+      amountIn7d: "2000000000",
+      minOutRaw: "1000000",
+      ttlSec: 300,
+      auctionDurationSec: 30,
+    };
+    const h1 = computeTermsHash(base);
+    const h2 = computeTermsHash({ ...base, amountIn7d: "3000000000" });
+    const h3 = computeTermsHash({ ...base, destRecipient: "0x0000000000000000000000009999999999999999999999999999999999999999" });
+    expect(h1).not.toBe(h2);
+    expect(h1).not.toBe(h3);
+    expect(h2).not.toBe(h3);
   });
 });

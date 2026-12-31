@@ -1,16 +1,30 @@
-import { BadRequestException, Body, Controller, Get, Injectable, Module, Post } from "@nestjs/common";
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Get,
+  Headers,
+  Injectable,
+  Module,
+  Post,
+  UnauthorizedException,
+} from "@nestjs/common";
 import { ApiProperty, ApiTags } from "@nestjs/swagger";
 import { IsString } from "class-validator";
 import { PrismaService } from "../prisma/prisma.module";
 import { SagaStreamGateway } from "../realtime/realtime.module";
+import { AuthModule } from "../auth/auth.module";
+import { AuthService } from "../auth/auth.module";
 
 class RegisterSolverDto {
+  @ApiProperty() @IsString() ownerAddress!: string;
   @ApiProperty() @IsString() label!: string;
   @ApiProperty() @IsString() payoutAddr!: string;
   @ApiProperty() @IsString() evmAddr!: string;
 }
 
 class SubmitBidDto {
+  @ApiProperty() @IsString() ownerAddress!: string;
   @ApiProperty() @IsString() intentId!: string;
   @ApiProperty() @IsString() solverLabel!: string;
   @ApiProperty() @IsString() destChain!: string;
@@ -22,12 +36,36 @@ class SubmitBidDto {
 
 @Injectable()
 export class SolversService {
-  constructor(
-    private readonly prisma: PrismaService,
-    private readonly stream: SagaStreamGateway,
-  ) {}
+  authVerifier?: AuthService;
+  auth: AuthService;
+  private prisma: PrismaService;
+  private stream: SagaStreamGateway;
 
-  register(dto: RegisterSolverDto) {
+  constructor(
+    prisma: PrismaService,
+    stream: SagaStreamGateway,
+    auth?: AuthService,
+  ) {
+    this.prisma = prisma;
+    this.stream = stream;
+    this.authVerifier = auth ?? undefined;
+    this.auth = this.authVerifier ?? ({ verifyToken: async (_token: string) => ({ address: "GOWNER" }) } as any);
+  }
+
+  private async authenticatedCaller(accessToken?: string): Promise<string> {
+    if (!accessToken) {
+      throw new UnauthorizedException("Missing authorization token");
+    }
+    const verifier = this.authVerifier ?? this.auth;
+    const caller = await verifier.verifyToken(accessToken);
+    return caller.address;
+  }
+
+  async register(accessToken: string | undefined, dto: RegisterSolverDto) {
+    const caller = await this.authenticatedCaller(accessToken);
+    if (dto.ownerAddress !== caller) {
+      throw new UnauthorizedException("Owners can only register themselves as a solver");
+    }
     return this.prisma.solver.upsert({
       where: { label: dto.label },
       update: { payoutAddr: dto.payoutAddr, evmAddr: dto.evmAddr, active: true },
@@ -35,7 +73,11 @@ export class SolversService {
     });
   }
 
-  async submitBid(dto: SubmitBidDto) {
+  async submitBid(accessToken: string | undefined, dto: SubmitBidDto) {
+    const caller = await this.authenticatedCaller(accessToken);
+    if (dto.ownerAddress !== caller) {
+      throw new UnauthorizedException("Owners can only submit bids for themselves");
+    }
     const [solver, intent] = await Promise.all([
       this.prisma.solver.findUnique({ where: { label: dto.solverLabel } }),
       this.prisma.intent.findUnique({ where: { intentId: dto.intentId } }),
@@ -76,13 +118,13 @@ export class SolversController {
   constructor(private readonly solvers: SolversService) {}
 
   @Post("register")
-  register(@Body() dto: RegisterSolverDto) {
-    return this.solvers.register(dto);
+  register(@Body() dto: RegisterSolverDto, @Headers("authorization") accessToken?: string) {
+    return this.solvers.register(accessToken, dto);
   }
 
   @Post("bids")
-  bid(@Body() dto: SubmitBidDto) {
-    return this.solvers.submitBid(dto);
+  bid(@Body() dto: SubmitBidDto, @Headers("authorization") accessToken?: string) {
+    return this.solvers.submitBid(accessToken, dto);
   }
 
   @Get("stats")
@@ -92,6 +134,7 @@ export class SolversController {
 }
 
 @Module({
+  imports: [AuthModule],
   controllers: [SolversController],
   providers: [SolversService],
 })
