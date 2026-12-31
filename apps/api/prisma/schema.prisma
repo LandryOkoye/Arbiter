@@ -193,16 +193,23 @@ model HitlApproval {
 }
 
 model HitlTermsApproval {
-  id           String   @id @default(cuid())
-  termsHash    String
-  ownerAddress String
-  nonce        String   @unique
-  signature    String?
-  expiresAtMs  BigInt
-  used         Boolean  @default(false)
-  approvedAtMs BigInt?
-  usedAtMs     BigInt?
-  createdAt    DateTime @default(now())
+  id             String   @id @default(cuid())
+  intentId       String   @unique
+  termsHash      String
+  ownerAddress   String
+  nonce          String   @unique
+  assetId        String
+  destChain      String
+  destRecipient  String
+  amountIn7d     String
+  minOutRaw      String
+  signingMessage String
+  signature      String?
+  expiresAtMs    BigInt
+  used           Boolean  @default(false)
+  approvedAtMs   BigInt?
+  usedAtMs       BigInt?
+  createdAt      DateTime @default(now())
 
   @@index([termsHash, ownerAddress, used])
 }

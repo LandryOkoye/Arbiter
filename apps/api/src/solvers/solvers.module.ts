@@ -12,7 +12,6 @@ import {
 } from "@nestjs/common";
 import { ApiProperty, ApiTags } from "@nestjs/swagger";
 import { IsString } from "class-validator";
-import { Keypair } from "@stellar/stellar-sdk";
 import { PrismaService } from "../prisma/prisma.module";
 import { SagaStreamGateway } from "../realtime/realtime.module";
 import { AuthModule } from "../auth/auth.module";
@@ -52,19 +51,10 @@ export class SolversService {
   }
 
   private adminAddresses(): string[] {
-    const configured = [process.env.ADMIN_ADDRESSES, process.env.ADMIN_ADDRESS]
-      .flatMap((value) => (value ?? "").split(","))
+    return (process.env.ADMIN_ADDRESSES ?? "")
+      .split(",")
       .map((value) => value.trim())
       .filter(Boolean);
-    const secret = process.env.ADMIN_STELLAR_SECRET;
-    if (secret) {
-      try {
-        configured.push(Keypair.fromSecret(secret).publicKey());
-      } catch {
-        // An unreadable admin secret grants no admin privilege.
-      }
-    }
-    return configured;
   }
 
   private assertAdmin(address: string) {

@@ -9,6 +9,23 @@ jobs:
   typescript:
     name: TypeScript (Build, Typecheck, Test)
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: arbiter
+          POSTGRES_PASSWORD: arbiter
+          POSTGRES_DB: arbiter
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U arbiter -d arbiter"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://arbiter:arbiter@localhost:5432/arbiter
+      JWT_SECRET: ci-jwt-secret-at-least-32-chars-long!!
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -20,7 +37,11 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @arbiter/api prisma:generate
+      - name: Push Prisma schema to Postgres
+        run: pnpm --filter @arbiter/api exec prisma db push --accept-data-loss --skip-generate
       - run: pnpm build
+      - name: HITL E2E against Postgres
+        run: pnpm --filter @arbiter/api run test:e2e
       - name: API AppModule smoke boot
         run: pnpm --filter @arbiter/api exec vitest run src/app.module.spec.ts
       - run: pnpm typecheck

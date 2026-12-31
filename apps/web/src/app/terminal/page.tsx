@@ -29,11 +29,14 @@ import {
 } from "@/lib/demo-data";
 
 interface ServerTermsResponse {
+  intentId: string;
   terms: {
+    intentId: string;
     ownerAddress: string;
     assetId: string;
     destChain: string;
     destRecipient: string;
+    destRecipientAddress: string;
     amountIn7d: string;
     minOutRaw: string;
     ttlSec: number;
@@ -284,6 +287,7 @@ export default function TerminalPage() {
             headers: { "Content-Type": "application/json", ...headers },
             body: JSON.stringify({
               ownerAddress: wallet.address,
+              intentId: serverTerms.intentId,
               signature,
               termsHash: serverTerms.termsHash,
               nonce: serverTerms.nonce,
@@ -291,15 +295,22 @@ export default function TerminalPage() {
           });
         }
 
-        const created = await apiFetch<{ intentId: string; state: SagaState }>("/v1/intents", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", ...headers },
-          body: JSON.stringify({
-            ...trade,
-            venue: "mock-rwa",
-            issuer: "backed",
-          }),
-        });
+        let created: { intentId: string; state: SagaState };
+        try {
+          created = await apiFetch<{ intentId: string; state: SagaState }>("/v1/intents", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...headers },
+            body: JSON.stringify({
+              ...trade,
+              intentId: serverTerms.intentId,
+              venue: "mock-rwa",
+              issuer: "backed",
+            }),
+          });
+        } catch (err) {
+          setServerTerms(null);
+          throw err;
+        }
         setSagaState(created.state);
         setSubmitNote(`Queued intent ${created.intentId.slice(0, 14)}… in Postgres and WebSocket stream`);
         setServerTerms(null);
@@ -651,10 +662,13 @@ export default function TerminalPage() {
                 <div className="card-subtle" aria-label="Server terms" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                   <div className="muted">Server terms</div>
                   <div className="mono" style={{ fontSize: 12, wordBreak: "break-all" }}>
+                    <div>intentId: {serverTerms.intentId}</div>
+                    <div>asset: {serverTerms.terms.assetId}</div>
+                    <div>amount: {serverTerms.terms.amountIn7d} (7d)</div>
+                    <div>chain: {serverTerms.terms.destChain}</div>
+                    <div>recipient: {serverTerms.terms.destRecipientAddress}</div>
                     <div>minOutRaw: {serverTerms.minOutRaw}</div>
                     <div>termsHash: {serverTerms.termsHash}</div>
-                    <div>recipient: {serverTerms.terms.destRecipient}</div>
-                    <div>amountIn7d: {serverTerms.terms.amountIn7d}</div>
                     <div>ttlSec: {serverTerms.terms.ttlSec} · auction: {serverTerms.terms.auctionDurationSec}s</div>
                     <div>requiresHitl: {String(serverTerms.requiresHitl)}</div>
                     {serverTerms.nonce && <div>nonce: {serverTerms.nonce}</div>}
@@ -662,6 +676,19 @@ export default function TerminalPage() {
                       <div>expires: {new Date(serverTerms.expiresAtMs).toISOString()}</div>
                     )}
                   </div>
+                  {serverTerms.signingMessage && (
+                    <pre
+                      className="mono"
+                      style={{
+                        fontSize: 12,
+                        whiteSpace: "pre-wrap",
+                        wordBreak: "break-word",
+                        margin: 0,
+                      }}
+                    >
+                      {serverTerms.signingMessage}
+                    </pre>
+                  )}
                 </div>
               )}
 
