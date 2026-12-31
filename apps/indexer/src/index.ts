@@ -25,6 +25,7 @@ if (isDirectEntry) {
     process.env.SOROBAN_MESSAGING_ADAPTER_ID ?? "",
   ].filter(Boolean);
 
+  const network = process.env.STELLAR_NETWORK ?? "testnet";
   const indexer = new IndexerService(prisma, {
     axelarApiUrl: process.env.AXELAR_GMP_API_URL ?? "https://testnet.api.axelarscan.io",
     stellarRpcUrl: process.env.STELLAR_RPC_URL ?? "https://soroban-testnet.stellar.org",
@@ -32,7 +33,12 @@ if (isDirectEntry) {
       process.env.STELLAR_NETWORK_PASSPHRASE ?? "Test SDF Network ; September 2015",
     contractIds,
     escrowContractId: process.env.SOROBAN_INTENT_ESCROW_ID,
+    ledgerContractId: process.env.SOROBAN_CLEARING_LEDGER_ID,
     keeperSecret: process.env.KEEPER_STELLAR_SECRET,
+    evmRpcUrl: process.env.BASE_SEPOLIA_RPC_URL ?? "https://sepolia.base.org",
+    evmDestRouterAddress: process.env.EVM_ARB_DEST_ROUTER_ADDRESS as `0x${string}` | undefined,
+    evmChainName: process.env.EVM_PRIMARY_CHAIN ?? "base-sepolia",
+    cursorSource: `stellar:${network}`,
   });
   indexer.start();
 
