@@ -35,6 +35,7 @@ if (isDirectEntry) {
           escrowContractId: escrowId,
           cctpTokenMessengerId: CCTP_STELLAR.testnet.tokenMessengerMinter,
           usdcSacId,
+          messagingContractId: process.env.SOROBAN_MESSAGING_ADAPTER_ID,
         })
       : undefined;
 
@@ -42,6 +43,7 @@ if (isDirectEntry) {
   const messageTransmitterV2 = process.env.BASE_SEPOLIA_CCTP_MESSAGE_TRANSMITTER_V2 as
     | Hex
     | undefined;
+  const nativeGasRaw = process.env.EVM_AXELAR_GAS_VALUE_WEI?.trim();
   const evmExecutor =
     agentEvmKey && messageTransmitterV2
       ? new LiveBaseSepoliaExecutor({
@@ -49,10 +51,15 @@ if (isDirectEntry) {
           privateKey: agentEvmKey,
           messageTransmitterV2,
           destRouter: process.env.EVM_ARB_DEST_ROUTER_ADDRESS as Hex | undefined,
+          usdcAddress: process.env.BASE_SEPOLIA_USDC_ADDRESS as Hex | undefined,
+          venueAdapter: process.env.EVM_MOCK_RWA_ADDRESS as Hex | undefined,
+          nativeGasValueWei: nativeGasRaw ? BigInt(nativeGasRaw) : 0n,
         })
       : undefined;
 
-  const runner = new AgentRunner(prisma, 3_000, sorobanExecutor, evmExecutor);
+  const runner = new AgentRunner(prisma, 3_000, sorobanExecutor, evmExecutor, {
+    irisApiUrl: process.env.CIRCLE_IRIS_API_URL,
+  });
   runner.start();
 
   const shutdown = async () => {
