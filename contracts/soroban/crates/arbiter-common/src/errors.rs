@@ -32,4 +32,7 @@ pub enum ArbiterError {
     AuctionClosed = 1025,
     BenchmarkNotBeaten = 1026,
     DuplicateIntent = 1027,
+    TokenNotRegistered = 1028,
+    SolverNotRegistered = 1029,
+    FillerNotAllowed = 1030,
 }
