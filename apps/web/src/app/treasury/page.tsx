@@ -1,56 +1,98 @@
 "use client";
 
 import { StrKeyBadge } from "@arbiter/ui";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   ArbiterMark,
   IconArrowDownLeft,
   IconArrowUpRight,
   IconCheck,
   IconCopy,
+  IconRefresh,
   IconVault,
   IconWave,
 } from "@/components/Icons";
 import { useWallet } from "@/components/WalletContext";
-import { apiFetch, type TreasurySummaryResponse, type UnsignedTxResponse } from "@/lib/api";
-import { DEMO_VAULT_W } from "@/lib/demo-data";
+import {
+  apiFetch,
+  authHeaders,
+  formatUsd,
+  usdcTo7d,
+  type TreasurySummaryResponse,
+  type UnsignedTxResponse,
+} from "@/lib/api";
 
 export default function TreasuryPage() {
   const wallet = useWallet();
   const [amount, setAmount] = useState("100");
   const [status, setStatus] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const [summary, setSummary] = useState<TreasurySummaryResponse | null>(null);
 
-  useEffect(() => {
+  const loadSummary = useCallback(async () => {
     if (!wallet.address || !wallet.apiOnline) {
       setSummary(null);
+      setLoadError(null);
       return;
     }
-    apiFetch<TreasurySummaryResponse>(`/v1/treasury/${wallet.address}`)
-      .then(setSummary)
-      .catch(() => setSummary(null));
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const next = await apiFetch<TreasurySummaryResponse>(`/v1/treasury/${wallet.address}`);
+      setSummary(next);
+    } catch (err) {
+      setSummary(null);
+      setLoadError((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
   }, [wallet.address, wallet.apiOnline]);
 
-  const liquid = summary ? Number(summary.liquidUsdc7d) / 1e7 : 4250;
-  const yieldParked = summary ? Number(summary.parkedYieldUsdc7d) / 1e7 : 18500;
-  const escrow = summary ? Number(summary.escrowedUsdc7d) / 1e7 : 1000;
+  useEffect(() => {
+    void loadSummary();
+  }, [loadSummary, wallet.lastSagaEvent]);
+
+  const liquid = summary ? Number(summary.liquidUsdc7d) / 1e7 : 0;
+  const yieldParked = summary ? Number(summary.parkedYieldUsdc7d) / 1e7 : 0;
+  const escrow = summary ? Number(summary.escrowedUsdc7d) / 1e7 : 0;
   const total = liquid + yieldParked + escrow;
+  const openEscrows = summary?.openEscrowsCount ?? 0;
+
+  const pct = (value: number) => (total > 0 ? ((value / total) * 100).toFixed(1) : "0.0");
+  const liquidWidth = total > 0 ? (liquid / total) * 100 : 0;
+  const yieldWidth = total > 0 ? (yieldParked / total) * 100 : 0;
+  const escrowWidth = total > 0 ? (escrow / total) * 100 : 0;
+
+  const hasLiveSummary = Boolean(summary && wallet.address && wallet.apiOnline);
+  const vaultContractId = summary?.vaultContractId ?? "";
 
   async function handleVaultAction(kind: "deposit" | "withdraw") {
     setBusy(true);
     setStatus(null);
     try {
-      if (!wallet.address || !wallet.apiOnline) {
-        setStatus(
-          `Connect Freighter with the live API running to sign a real ${kind} XDR for $${amount} USDC.`,
-        );
+      if (!wallet.apiOnline) {
+        setStatus("API is offline — start @arbiter/api before building Soroban vault transactions.");
         return;
       }
-      const amount7d = String(Math.round(Number(amount || "0") * 1e7));
+      if (!wallet.address) {
+        setStatus("Connect Freighter to sign a live Soroban vault transaction.");
+        return;
+      }
+      if (!wallet.accessToken) {
+        setStatus("Click Sign in in the top bar to authenticate with Freighter first.");
+        return;
+      }
+      const amount7d = usdcTo7d(amount);
+      if (BigInt(amount7d) <= 0n) {
+        setStatus("Enter a positive USDC amount.");
+        return;
+      }
       const tx = await apiFetch<UnsignedTxResponse>(`/v1/treasury/tx/${kind}`, {
         method: "POST",
+        headers: authHeaders(wallet.accessToken),
         body: JSON.stringify({ address: wallet.address, amount7d }),
       });
       if (!tx.unsignedXdr) {
@@ -59,8 +101,7 @@ export default function TreasuryPage() {
       }
       const submitted = await wallet.signAndSubmitXdr(tx.unsignedXdr, tx.networkPassphrase);
       setStatus(`Submitted ${kind} on Stellar Testnet (tx=${submitted.hash}).`);
-      const next = await apiFetch<TreasurySummaryResponse>(`/v1/treasury/${wallet.address}`);
-      setSummary(next);
+      await loadSummary();
     } catch (err) {
       setStatus(`Vault ${kind} error: ${(err as Error).message}`);
     } finally {
@@ -69,8 +110,9 @@ export default function TreasuryPage() {
   }
 
   async function copyVault() {
+    if (!vaultContractId) return;
     try {
-      await navigator.clipboard.writeText(DEMO_VAULT_W);
+      await navigator.clipboard.writeText(vaultContractId);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
@@ -80,30 +122,50 @@ export default function TreasuryPage() {
 
   return (
     <>
+      {!wallet.apiOnline && (
+        <div className="card-subtle" style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+          API offline — start <span className="mono">@arbiter/api</span> and connect Freighter to view live Soroban vault balances.
+        </div>
+      )}
+      {wallet.apiOnline && !wallet.address && (
+        <div className="card-subtle" style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+          Connect Freighter to load live Soroban vault balances and sign deposits or withdrawals.
+        </div>
+      )}
+      {loadError && (
+        <div className="t-wallet-error" role="alert">
+          Failed to load treasury summary: {loadError}
+        </div>
+      )}
+
       <div className="grid-3">
         <div className="kpi-card">
           <span className="kpi-label">Liquid USDC (Soroban Vault)</span>
           <div className="kpi-row">
-            <div className="kpi">${liquid.toLocaleString("en-US", { minimumFractionDigits: 2 })}</div>
-            <span className="delta-pill ok">Ready</span>
+            <div className="kpi">{hasLiveSummary ? formatUsd(liquid) : "—"}</div>
+            <span className={`delta-pill ${hasLiveSummary ? "ok" : ""}`}>
+              {hasLiveSummary ? "Live" : "Offline"}
+            </span>
           </div>
           <span className="muted">Available for instant escrow lock</span>
         </div>
         <div className="kpi-card">
-          <span className="kpi-label">Parked in Idle Yield (M1 Mock)</span>
+          <span className="kpi-label">Parked in Idle Yield</span>
           <div className="kpi-row">
-            <div className="kpi">${yieldParked.toLocaleString("en-US", { minimumFractionDigits: 2 })}</div>
-            <span className="delta-pill">4.6% APY</span>
+            <div className="kpi">{hasLiveSummary ? formatUsd(yieldParked) : "—"}</div>
+            <span className="delta-pill">{summary?.yieldSource ?? "M1 Mock"}</span>
           </div>
           <span className="muted">Auto-unwinds when trade exceeds liquid</span>
         </div>
         <div className="kpi-card">
           <span className="kpi-label">Active Escrow Locks</span>
           <div className="kpi-row">
-            <div className="kpi">${escrow.toLocaleString("en-US", { minimumFractionDigits: 2 })}</div>
-            <span className="delta-pill">1 Saga</span>
+            <div className="kpi">{hasLiveSummary ? formatUsd(escrow) : "—"}</div>
+            <span className="delta-pill">
+              {hasLiveSummary ? `${openEscrows} ${openEscrows === 1 ? "Saga" : "Sagas"}` : "—"}
+            </span>
           </div>
-          <span className="muted">In-flight Base Sepolia settlement</span>
+          <span className="muted">Open intents in Postgres control plane</span>
         </div>
       </div>
 
@@ -113,31 +175,57 @@ export default function TreasuryPage() {
           <div>
             <h2 style={{ marginBottom: 4 }}>Capital Allocation</h2>
             <span className="muted">
-              Total managed balance: <strong className="mono" style={{ color: "#fff" }}>${total.toLocaleString("en-US", { minimumFractionDigits: 2 })}</strong>
+              Total managed balance:{" "}
+              <strong className="mono" style={{ color: "#fff" }}>
+                {hasLiveSummary ? formatUsd(total) : "—"}
+              </strong>
             </span>
           </div>
-          <span className="pill ok">
-            <span className="pill-dot" />
-            Auto-Unwind Enabled
-          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <button
+              type="button"
+              className="btn ghost sm"
+              disabled={loading || !wallet.address || !wallet.apiOnline}
+              onClick={() => void loadSummary()}
+            >
+              <IconRefresh size={13} />
+              <span>{loading ? "Refreshing…" : "Refresh"}</span>
+            </button>
+            <span className={`pill ${hasLiveSummary ? "ok" : ""}`}>
+              <span className="pill-dot" />
+              {hasLiveSummary ? "Synced" : "No Wallet"}
+            </span>
+          </div>
         </div>
-        <div className="limit-segments">
-          {Array.from({ length: 10 }).map((_, i) => (
-            <div
-              key={i}
-              className={`limit-seg ${i < 2 ? "s1" : i < 9 ? "s4" : "s7"}`}
-            />
-          ))}
+        <div
+          className="exposure-bar"
+          role="img"
+          aria-label={
+            hasLiveSummary && total > 0
+              ? `Liquid ${pct(liquid)}%, Idle Yield ${pct(yieldParked)}%, Escrow ${pct(escrow)}%`
+              : "No capital allocated"
+          }
+          style={{ marginTop: 12, marginBottom: 14 }}
+        >
+          {total > 0 ? (
+            <>
+              <div className="exposure-seg" style={{ width: `${liquidWidth}%`, background: "#e84e14" }} />
+              <div className="exposure-seg" style={{ width: `${yieldWidth}%`, background: "#ff9452" }} />
+              <div className="exposure-seg" style={{ width: `${escrowWidth}%`, background: "#f5f5f5" }} />
+            </>
+          ) : (
+            <div className="exposure-seg" style={{ width: "100%", background: "rgba(237, 237, 237, 0.08)" }} />
+          )}
         </div>
         <div style={{ display: "flex", gap: 20, flexWrap: "wrap", fontSize: 12, color: "var(--text-secondary)" }}>
           <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <span className="swatch" style={{ background: "#e84e14" }} /> Liquid (17.9%)
+            <span className="swatch" style={{ background: "#e84e14" }} /> Liquid ({pct(liquid)}%)
           </span>
           <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <span className="swatch" style={{ background: "#ff9452" }} /> Idle Yield (77.9%)
+            <span className="swatch" style={{ background: "#ff9452" }} /> Idle Yield ({pct(yieldParked)}%)
           </span>
           <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <span className="swatch" style={{ background: "#f5f5f5" }} /> Escrow (4.2%)
+            <span className="swatch" style={{ background: "#f5f5f5" }} /> Escrow ({pct(escrow)}%)
           </span>
         </div>
       </section>
@@ -206,10 +294,11 @@ export default function TreasuryPage() {
 
         <section className="card" style={{ display: "flex", flexDirection: "column", justifyContent: "space-between", gap: 16 }}>
           <div>
-            <h2>CAP-84 Muxed Contract Account (W…)</h2>
+            <h2>Treasury Vault Contract (CAP-84 Ready)</h2>
             <p className="muted" style={{ margin: "0 0 16px", lineHeight: 1.55 }}>
               Under Protocol 30 (CAP-84), Arbiter attributes virtual user sub-balances inside a
-              single shared treasury contract using <span className="mono">W…</span> strkey addresses.
+              shared Soroban treasury vault contract (<span className="mono">C…</span> / muxed{" "}
+              <span className="mono">W…</span> strkeys).
             </p>
             <div className="metallic-card" style={{ minHeight: 160 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -219,7 +308,13 @@ export default function TreasuryPage() {
                 </span>
               </div>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-end", gap: 12 }}>
-                <StrKeyBadge address={DEMO_VAULT_W} />
+                {vaultContractId ? (
+                  <StrKeyBadge address={vaultContractId} />
+                ) : (
+                  <span className="mono muted" style={{ fontSize: 12 }}>
+                    SOROBAN_TREASURY_VAULT_ID not configured
+                  </span>
+                )}
                 <div
                   style={
                     {
@@ -233,9 +328,15 @@ export default function TreasuryPage() {
               </div>
             </div>
           </div>
-          <button type="button" className="btn ghost sm" style={{ alignSelf: "flex-start" }} onClick={copyVault}>
+          <button
+            type="button"
+            className="btn ghost sm"
+            style={{ alignSelf: "flex-start" }}
+            disabled={!vaultContractId}
+            onClick={() => void copyVault()}
+          >
             {copied ? <IconCheck size={13} /> : <IconCopy size={13} />}
-            <span>{copied ? "Copied W-address" : "Copy W… Address"}</span>
+            <span>{copied ? "Copied contract ID" : "Copy Vault Contract ID"}</span>
           </button>
         </section>
       </div>

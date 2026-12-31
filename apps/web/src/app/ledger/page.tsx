@@ -2,17 +2,58 @@
 
 import type { SagaState } from "@arbiter/types";
 import { SagaStepper } from "@arbiter/ui";
-import { useMemo, useState } from "react";
-import { IconDownload, IconSearch } from "@/components/Icons";
-import { DEMO_CORPORATE_ACTIONS, DEMO_INTENTS, formatUsdc7d } from "@/lib/demo-data";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { IconDownload, IconRefresh, IconSearch } from "@/components/Icons";
+import { useWallet } from "@/components/WalletContext";
+import {
+  apiFetch,
+  exportRowsToCsv,
+  formatUnits7d,
+  formatUsdc7d,
+  shortId,
+  type ApiCorporateAction,
+  type ApiIntent,
+} from "@/lib/api";
 
 export default function LedgerPage() {
+  const wallet = useWallet();
+  const [intents, setIntents] = useState<ApiIntent[]>([]);
+  const [actions, setActions] = useState<ApiCorporateAction[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<"ALL" | SagaState>("ALL");
 
+  const loadData = useCallback(async () => {
+    if (!wallet.apiOnline) {
+      setIntents([]);
+      setActions([]);
+      setLoadError(null);
+      return;
+    }
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const [ledgerRows, corpActions] = await Promise.all([
+        apiFetch<ApiIntent[]>("/v1/ledger"),
+        apiFetch<ApiCorporateAction[]>("/v1/corporate-actions"),
+      ]);
+      setIntents(ledgerRows);
+      setActions(corpActions);
+    } catch (err) {
+      setLoadError((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }, [wallet.apiOnline]);
+
+  useEffect(() => {
+    void loadData();
+  }, [loadData, wallet.lastSagaEvent]);
+
   const rows = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return DEMO_INTENTS.filter((i) => {
+    return intents.filter((i) => {
       if (statusFilter !== "ALL" && i.state !== statusFilter) return false;
       if (!q) return true;
       return (
@@ -22,53 +63,80 @@ export default function LedgerPage() {
         (i.fillProofHash ?? "").toLowerCase().includes(q)
       );
     });
-  }, [query, statusFilter]);
+  }, [intents, query, statusFilter]);
+
+  const settledIntents = useMemo(
+    () => intents.filter((i) => i.state === "SETTLED"),
+    [intents],
+  );
+  const clearedVolume7d = useMemo(
+    () => settledIntents.reduce((acc, i) => acc + BigInt(i.amountIn7d), 0n),
+    [settledIntents],
+  );
+  const dustTotal7d = useMemo(
+    () => settledIntents.reduce((acc, i) => acc + BigInt(i.dust7d ?? "0"), 0n),
+    [settledIntents],
+  );
 
   function exportCsv() {
-    const header = "intentId,assetId,destChain,amountIn7d,state,gear,winningSolver,fillProofHash";
-    const lines = DEMO_INTENTS.map((i) =>
+    const header = "intentId,ownerAddress,destChain,assetId,amountIn7d,minOutRaw,realizedOutRaw,state,gear,winningSolver,feePaid7d,dust7d,fillProofHash";
+    const lines = rows.map((i) =>
       [
         i.intentId,
-        i.assetId,
+        i.ownerAddress,
         i.destChain,
+        i.assetId,
         i.amountIn7d,
+        i.minOutRaw,
+        i.realizedOutRaw ?? "",
         i.state,
         i.gear ?? "",
         i.winningSolver ?? "",
+        i.feePaid7d ?? "",
+        i.dust7d ?? "",
         i.fillProofHash ?? "",
       ].join(","),
     );
-    const blob = new Blob([[header, ...lines].join("\n")], { type: "text/csv" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "arbiter-clearing-ledger.csv";
-    a.click();
-    URL.revokeObjectURL(url);
+    exportRowsToCsv("arbiter-clearing-ledger.csv", header, lines);
   }
 
   return (
     <>
+      {!wallet.apiOnline && (
+        <div className="card-subtle" style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+          API offline — start <span className="mono">@arbiter/api</span> to load the live clearing ledger and corporate actions.
+        </div>
+      )}
+      {loadError && (
+        <div className="t-wallet-error" role="alert">
+          Failed to load clearing ledger: {loadError}
+        </div>
+      )}
+
       <div className="grid-3">
         <div className="kpi-card">
-          <span className="kpi-label">Cleared Volume</span>
+          <span className="kpi-label">Cleared Volume (Settled)</span>
           <div className="kpi-row">
-            <div className="kpi">$11,700.00</div>
-            <span className="delta-pill ok">{DEMO_INTENTS.length} intents</span>
+            <div className="kpi">{wallet.apiOnline ? formatUsdc7d(clearedVolume7d) : "—"}</div>
+            <span className={`delta-pill ${settledIntents.length > 0 ? "ok" : ""}`}>
+              {wallet.apiOnline ? `${intents.length} intents` : "Offline"}
+            </span>
           </div>
         </div>
         <div className="kpi-card">
           <span className="kpi-label">Dust Reconciliation Delta</span>
           <div className="kpi-row">
-            <div className="kpi">0.0000000</div>
-            <span className="delta-pill ok">Exact 7d</span>
+            <div className="kpi">{wallet.apiOnline ? formatUnits7d(dustTotal7d) : "—"}</div>
+            <span className={`delta-pill ${dustTotal7d === 0n && wallet.apiOnline ? "ok" : ""}`}>
+              Exact 7d
+            </span>
           </div>
         </div>
         <div className="kpi-card">
           <span className="kpi-label">Corporate Actions Logged</span>
           <div className="kpi-row">
-            <div className="kpi">{DEMO_CORPORATE_ACTIONS.length}</div>
-            <span className="delta-pill">bAAPL · bCSPX</span>
+            <div className="kpi">{wallet.apiOnline ? actions.length : "—"}</div>
+            <span className="delta-pill">Live API</span>
           </div>
         </div>
       </div>
@@ -99,7 +167,16 @@ export default function LedgerPage() {
                 </button>
               ))}
             </div>
-            <button type="button" className="btn sm" onClick={exportCsv}>
+            <button
+              type="button"
+              className="btn ghost sm"
+              disabled={loading || !wallet.apiOnline}
+              onClick={() => void loadData()}
+            >
+              <IconRefresh size={13} />
+              <span>{loading ? "Refreshing…" : "Refresh"}</span>
+            </button>
+            <button type="button" className="btn sm" disabled={rows.length === 0} onClick={exportCsv}>
               <IconDownload size={13} />
               <span>Export CSV</span>
             </button>
@@ -121,13 +198,13 @@ export default function LedgerPage() {
             <tbody>
               {rows.map((i) => (
                 <tr key={i.intentId}>
-                  <td className="mono" style={{ whiteSpace: "nowrap" }}>
-                    {i.intentId}
+                  <td className="mono" style={{ whiteSpace: "nowrap" }} title={i.intentId}>
+                    {shortId(i.intentId)}
                   </td>
                   <td style={{ whiteSpace: "nowrap" }}>
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
                       <span className={`asset-avatar ${i.assetId === "bAAPL" ? "aapl" : "cspx"}`}>
-                        {i.assetId === "bAAPL" ? "AP" : "SP"}
+                        {i.assetId.slice(1, 3).toUpperCase()}
                       </span>
                       {i.assetId}
                     </span>
@@ -143,19 +220,31 @@ export default function LedgerPage() {
                   </td>
                   <td
                     className="mono"
+                    title={i.fillProofHash ?? undefined}
                     style={{
                       fontSize: 11.5,
                       color: i.fillProofHash ? "var(--ok)" : "var(--text-muted)",
                       whiteSpace: "nowrap",
                     }}
                   >
-                    {i.fillProofHash ?? "—"}
+                    {i.fillProofHash ? shortId(i.fillProofHash) : "—"}
                   </td>
                   <td style={{ whiteSpace: "nowrap" }}>
                     <SagaStepper state={i.state} />
                   </td>
                 </tr>
               ))}
+              {rows.length === 0 && (
+                <tr>
+                  <td colSpan={6} style={{ textAlign: "center", color: "var(--text-muted)", padding: 24 }}>
+                    {!wallet.apiOnline
+                      ? "API offline — no live ledger data loaded."
+                      : loading
+                        ? "Loading ledger entries…"
+                        : "No intents recorded in the clearing ledger yet."}
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
         </div>
@@ -178,9 +267,9 @@ export default function LedgerPage() {
               </tr>
             </thead>
             <tbody>
-              {DEMO_CORPORATE_ACTIONS.map((a) => (
+              {actions.map((a) => (
                 <tr key={a.actionId}>
-                  <td className="mono">{a.actionId}</td>
+                  <td className="mono" title={a.actionId}>{shortId(a.actionId)}</td>
                   <td>{a.assetId}</td>
                   <td>
                     <span className="pill warn">{a.kind}</span>
@@ -189,10 +278,17 @@ export default function LedgerPage() {
                     {a.ratioNumerator} / {a.ratioDenominator}
                   </td>
                   <td className="mono" style={{ color: "var(--text-secondary)" }}>
-                    {a.sourceTxHash ?? "—"}
+                    {a.sourceTxHash ? shortId(a.sourceTxHash) : "—"}
                   </td>
                 </tr>
               ))}
+              {actions.length === 0 && (
+                <tr>
+                  <td colSpan={5} style={{ textAlign: "center", color: "var(--text-muted)", padding: 24 }}>
+                    {wallet.apiOnline ? "No corporate actions logged yet." : "API offline."}
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
         </div>
