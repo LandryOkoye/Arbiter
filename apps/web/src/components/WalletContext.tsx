@@ -32,7 +32,11 @@ interface WalletContextValue {
   authenticate: () => Promise<string | null>;
   disconnect: () => void;
   signAuthMessage: (message: string) => Promise<string>;
-  signAndSubmitXdr: (unsignedXdr: string, networkPassphrase?: string) => Promise<{ hash: string }>;
+  signAndSubmitXdr: (
+    unsignedXdr: string,
+    networkPassphrase?: string,
+    opts?: { waitForConfirmation?: boolean },
+  ) => Promise<{ hash: string }>;
 }
 
 const WalletContext = createContext<WalletContextValue | null>(null);
@@ -198,7 +202,11 @@ export function WalletProvider({ children }: { children: ReactNode }) {
   );
 
   const signAndSubmitXdr = useCallback(
-    async (unsignedXdr: string, networkPassphrase = STELLAR_NETWORK_PASSPHRASE) => {
+    async (
+      unsignedXdr: string,
+      networkPassphrase = STELLAR_NETWORK_PASSPHRASE,
+      opts?: { waitForConfirmation?: boolean },
+    ) => {
       if (!address) {
         throw new Error("Connect Freighter wallet first");
       }
@@ -215,7 +223,11 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       return apiFetch<{ hash: string }>("/v1/treasury/tx/submit", {
         method: "POST",
         headers: authHeaders(accessToken),
-        body: JSON.stringify({ ownerAddress: address, signedXdr: res.signedTxXdr }),
+        body: JSON.stringify({
+          ownerAddress: address,
+          signedXdr: res.signedTxXdr,
+          ...(opts?.waitForConfirmation ? { waitForConfirmation: true } : {}),
+        }),
       });
     },
     [address, accessToken],

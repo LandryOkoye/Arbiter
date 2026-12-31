@@ -1,4 +1,4 @@
-import { Keypair } from "@stellar/stellar-sdk";
+import { Keypair, scValToNative } from "@stellar/stellar-sdk";
 import { validate } from "class-validator";
 import { createHash } from "node:crypto";
 import { getAssetConfig, normalize7ToDecimals } from "@arbiter/config";
@@ -20,6 +20,7 @@ import {
   verifySignedNavSnapshot,
 } from "./oracle/nav-oracle";
 import { SolversService } from "./solvers/solvers.module";
+import { SorobanTxService } from "./stellar/soroban-tx.service";
 import type { PrismaService } from "./prisma/prisma.module";
 import type { SagaStreamGateway } from "./realtime/realtime.module";
 
@@ -986,5 +987,234 @@ describe("verifyStellarMessageSignature (Ed25519 + SEP-53)", () => {
 
     // Wrong message fails
     expect(verifyStellarMessageSignature(kp.publicKey(), "tampered", rawSig)).toBe(false);
+  });
+});
+
+describe("Step 2 on-chain create_intent XDR & confirmation", () => {
+  it("encodes CreateIntentParams and SignedNavSnapshot ScMap keys in strict ASCII order", () => {
+    const owner = Keypair.random().publicKey();
+    const svc = new SorobanTxService();
+    const nav = signNavSnapshot({
+      assetId: "bAAPL",
+      referencePrice7d: "2000000000",
+      spotPrice7d: "2000000000",
+      pegDriftBps: 0,
+      observedAtMs: 1_700_000_000_000,
+      source: "arbiter-nav-oracle",
+    });
+
+    const scVal = svc.buildCreateIntentArgs({
+      intentId: `0x${"11".repeat(32)}`,
+      ownerAddress: owner,
+      callerAddress: owner,
+      destChain: "base-sepolia",
+      destRecipientBytes32: evmAddressToBytes32("0x000000000000000000000000000000000000dEaD"),
+      assetId: "bAAPL",
+      venue: "mock-rwa",
+      issuer: "backed",
+      assetProvenance: "CANONICAL",
+      amountIn7d: "2000000000",
+      minOutRaw: "992512500000000000",
+      maxSlippageBps: 50,
+      routeHash: `0x${"22".repeat(32)}`,
+      auctionDurationSec: 30,
+      ttlSec: 300,
+      nav,
+    });
+
+    const entries = (scVal as unknown as { map: Array<{ key: { sym: { bytes: Uint8Array } }; val: unknown }> }).map;
+    const keys = entries.map((e) => Buffer.from(e.key.sym.bytes).toString("utf8"));
+    expect(keys).toEqual([...keys].sort());
+    expect(keys).toHaveLength(16);
+
+    const navEntry = entries.find((e) => Buffer.from(e.key.sym.bytes).toString("utf8") === "nav")!;
+    const navEntries = (navEntry.val as { map: Array<{ key: { sym: { bytes: Uint8Array } }; val: unknown }> }).map;
+    const navKeys = navEntries.map((e) => Buffer.from(e.key.sym.bytes).toString("utf8"));
+    expect(navKeys).toEqual([...navKeys].sort());
+    expect(navKeys).toEqual([
+      "asset_id",
+      "observed_at_sec",
+      "peg_drift_bps",
+      "reference_price_7d",
+      "signature",
+      "spot_price_7d",
+    ]);
+
+    const native = scValToNative(scVal) as {
+      asset_provenance: number;
+      nav: { signature: Uint8Array };
+    };
+    expect(native.nav.signature.length).toBe(64);
+    expect(native.asset_provenance).toBe(0);
+  });
+
+  it("defers OPEN_AUCTION RailJob until confirmIntent when SOROBAN_INTENT_ESCROW_ID is set", async () => {
+    vi.stubEnv("SOROBAN_INTENT_ESCROW_ID", "CCUF27HGEH6ALYAMZLDZQ3OLKY3T4TG5PNFAQCENCX3HBPYE542B2FKX");
+    const railJobCreate = vi.fn(async (d: any) => d);
+    const prisma = {
+      $transaction: async (fn: any) =>
+        fn({
+          intent: { create: vi.fn(async (d: any) => d.data) },
+          intentEvent: { create: vi.fn(async (d: any) => d) },
+          railJob: { create: railJobCreate },
+        }),
+    } as unknown as PrismaService;
+    const svc = new IntentsService(
+      prisma,
+      {} as SagaStreamGateway,
+      { verifyToken: vi.fn(async () => ({ address: "GOWNER" })) } as unknown as AuthService,
+      { getPolicy: vi.fn(async () => null) } as unknown as PolicyService,
+    );
+
+    try {
+      await svc.createIntent("token", {
+        ownerAddress: "GOWNER",
+        destChain: "base-sepolia",
+        destRecipient: "0x000000000000000000000000000000000000dEaD",
+        assetId: "bAAPL",
+        amountIn7d: "2000000000",
+        maxSlippageBps: 50,
+      });
+      expect(railJobCreate).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("confirms on-chain create_intent, overwrites provisional deadlines, and queues OPEN_AUCTION", async () => {
+    const owner = "GOWNER";
+    const intentId = `0x${"ab".repeat(32)}`;
+    const txHash = "cd".repeat(32);
+    const storedIntent = {
+      intentId,
+      ownerAddress: owner,
+      destChain: "base-sepolia",
+      destRecipient: evmAddressToBytes32("0x000000000000000000000000000000000000dEaD"),
+      assetId: "bAAPL",
+      venue: "mock-rwa",
+      issuer: "backed",
+      assetProvenance: "CANONICAL",
+      amountIn7d: "2000000000",
+      minOutRaw: "992512500000000000",
+      maxSlippageBps: 50,
+      benchmarkPrice7d: "2000000000",
+      routeHash: `0x${"22".repeat(32)}`,
+      state: "INTENT_CREATED",
+      stellarTxHash: null,
+      createdAtMs: 1_700_000_000_000n,
+      auctionDeadlineMs: 1_700_000_030_000n,
+      fillDeadlineMs: 1_700_000_300_000n,
+      refundDeadlineMs: 1_700_021_900_000n,
+    };
+
+    const intentUpdate = vi.fn(async (args: any) => ({ ...storedIntent, ...args.data }));
+    const intentEventCreate = vi.fn(async (args: any) => args.data);
+    const railJobUpsert = vi.fn(async (args: any) => args.create);
+    const emitSagaUpdate = vi.fn();
+
+    const prisma = {
+      intent: { findUnique: vi.fn(async () => storedIntent) },
+      $transaction: async (fn: any) =>
+        fn({
+          intent: { update: intentUpdate },
+          intentEvent: { create: intentEventCreate },
+          railJob: { upsert: railJobUpsert },
+        }),
+    } as unknown as PrismaService;
+
+    const soroban = {
+      waitForTransactionSuccess: vi.fn(async () => undefined),
+      readIntentState: vi.fn(async () => ({
+        owner,
+        state: "INTENT_CREATED",
+        amountIn7d: "2000000000",
+        minOutRaw: "992512500000000000",
+        destToken: `0x${"00".repeat(12)}${"22".repeat(20)}`,
+        destTokenDecimals: 18,
+        auctionDeadlineSec: 1_700_000_100,
+        fillDeadlineSec: 1_700_000_400,
+        refundDeadlineSec: 1_700_022_000,
+      })),
+    } as unknown as SorobanTxService;
+
+    const svc = new IntentsService(
+      prisma,
+      { emitSagaUpdate } as unknown as SagaStreamGateway,
+      { verifyToken: vi.fn(async () => ({ address: owner })) } as unknown as AuthService,
+      { getPolicy: vi.fn(async () => null) } as unknown as PolicyService,
+      soroban,
+    );
+
+    const updated = await svc.confirmIntent("token", intentId, { ownerAddress: owner, txHash });
+    expect(soroban.waitForTransactionSuccess).toHaveBeenCalledWith(txHash);
+    expect(updated.stellarTxHash).toBe(txHash);
+    expect(updated.auctionDeadlineMs).toBe(1_700_000_100_000n);
+    expect(updated.fillDeadlineMs).toBe(1_700_000_400_000n);
+    expect(updated.refundDeadlineMs).toBe(1_700_022_000_000n);
+    expect(railJobUpsert).toHaveBeenCalledTimes(1);
+    expect(emitSagaUpdate).toHaveBeenCalledTimes(1);
+
+    // Rejects mismatched on-chain terms
+    (soroban.readIntentState as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      owner,
+      state: "INTENT_CREATED",
+      amountIn7d: "9999999990",
+      minOutRaw: "992512500000000000",
+      destToken: `0x${"00".repeat(12)}${"22".repeat(20)}`,
+      destTokenDecimals: 18,
+      auctionDeadlineSec: 1_700_000_100,
+      fillDeadlineSec: 1_700_000_400,
+      refundDeadlineSec: 1_700_022_000,
+    });
+    await expect(
+      svc.confirmIntent("token", intentId, { ownerAddress: owner, txHash }),
+    ).rejects.toThrow(/does not match recorded intent terms/);
+  });
+
+  it("rejects buildCreateIntentTx when already confirmed or reference price drifted", async () => {
+    const owner = "GOWNER";
+    const intentId = `0x${"ef".repeat(32)}`;
+    const baseIntent = {
+      intentId,
+      ownerAddress: owner,
+      destChain: "base-sepolia",
+      destRecipient: evmAddressToBytes32("0x000000000000000000000000000000000000dEaD"),
+      assetId: "bAAPL",
+      venue: "mock-rwa",
+      issuer: "backed",
+      assetProvenance: "CANONICAL",
+      amountIn7d: "2000000000",
+      minOutRaw: "992512500000000000",
+      maxSlippageBps: 50,
+      benchmarkPrice7d: "2000000000",
+      routeHash: `0x${"22".repeat(32)}`,
+      state: "INTENT_CREATED",
+      stellarTxHash: "aa".repeat(32),
+      createdAtMs: 1_700_000_000_000n,
+      auctionDeadlineMs: 1_700_000_030_000n,
+      fillDeadlineMs: 1_700_000_300_000n,
+      refundDeadlineMs: 1_700_021_900_000n,
+    };
+
+    const makeSvc = (row: typeof baseIntent) =>
+      new IntentsService(
+        { intent: { findUnique: vi.fn(async () => row) } } as unknown as PrismaService,
+        {} as SagaStreamGateway,
+        { verifyToken: vi.fn(async () => ({ address: owner })) } as unknown as AuthService,
+        { getPolicy: vi.fn(async () => null) } as unknown as PolicyService,
+        { buildCreateIntentTx: vi.fn() } as unknown as SorobanTxService,
+      );
+
+    await expect(
+      makeSvc(baseIntent).buildCreateIntentTx("token", intentId, { ownerAddress: owner }),
+    ).rejects.toThrow(/already confirmed/);
+
+    await expect(
+      makeSvc({ ...baseIntent, stellarTxHash: null, benchmarkPrice7d: "1000000000" }).buildCreateIntentTx(
+        "token",
+        intentId,
+        { ownerAddress: owner },
+      ),
+    ).rejects.toThrow(/reference price changed/);
   });
 });

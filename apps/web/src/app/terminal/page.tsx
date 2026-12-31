@@ -29,6 +29,7 @@ import {
   type ApiIntent,
   type ApiPolicyMirror,
   type TreasurySummaryResponse,
+  type UnsignedTxResponse,
 } from "@/lib/api";
 
 type FlowMetricKey = "NOTIONAL" | "SOLVER_A" | "DIRECT_B";
@@ -465,10 +466,57 @@ export default function TerminalPage() {
         throw err;
       }
       setSagaState(created.state);
-      setSubmitNote(
-        `Queued intent ${shortId(created.intentId, 10, 6)} in Postgres (on-chain create_intent XDR lands in Step 2).`,
-      );
+      const hitlRequired = serverTerms.requiresHitl;
       setServerTerms(null);
+
+      // Step 2: Sign on-chain HITL approval (if required) and intent-escrow::create_intent.
+      if (hitlRequired) {
+        const hitlTx = await apiFetch<UnsignedTxResponse>(
+          `/v1/intents/${created.intentId}/tx/hitl-build`,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ ownerAddress: wallet.address }),
+          },
+        );
+        if (hitlTx.unsignedXdr) {
+          setSubmitNote("Confirming on-chain HITL approval in Freighter…");
+          await wallet.signAndSubmitXdr(hitlTx.unsignedXdr, hitlTx.networkPassphrase, {
+            waitForConfirmation: true,
+          });
+        }
+      }
+
+      const createTx = await apiFetch<UnsignedTxResponse>(
+        `/v1/intents/${created.intentId}/tx/build`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ ownerAddress: wallet.address }),
+        },
+      );
+
+      if (createTx.unsignedXdr) {
+        setSubmitNote("Sign Soroban create_intent escrow lock in Freighter…");
+        const submitted = await wallet.signAndSubmitXdr(
+          createTx.unsignedXdr,
+          createTx.networkPassphrase,
+        );
+        setSubmitNote(`Confirming ${shortId(submitted.hash, 10, 6)} and syncing deadlines…`);
+        const confirmed = await apiFetch<ApiIntent>(`/v1/intents/${created.intentId}/confirm`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ ownerAddress: wallet.address, txHash: submitted.hash }),
+        });
+        setSagaState(confirmed.state);
+        setSubmitNote(
+          `Locked on Soroban (tx=${shortId(submitted.hash, 10, 6)}) · fill deadline ${new Date(Number(confirmed.fillDeadlineMs)).toLocaleTimeString()}`,
+        );
+      } else {
+        setSubmitNote(
+          `Recorded intent ${shortId(created.intentId, 10, 6)} in Postgres (${createTx.error ?? "Soroban contract ID not configured"}).`,
+        );
+      }
       await loadWorkspaceData();
     } catch (err) {
       setSubmitNote(`Intent error: ${(err as Error).message}`);
@@ -976,7 +1024,10 @@ export default function TerminalPage() {
                         />
                       </td>
                       <td className="mono" style={{ fontSize: 12, whiteSpace: "nowrap" }} title={intent.intentId}>
-                        {shortId(intent.intentId)}
+                        <div>{shortId(intent.intentId)}</div>
+                        <div className="muted" style={{ fontSize: 10 }}>
+                          {intent.stellarTxHash ? `tx ${shortId(intent.stellarTxHash, 6, 4)}` : "DB only"}
+                        </div>
                       </td>
                       <td style={{ whiteSpace: "nowrap" }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>

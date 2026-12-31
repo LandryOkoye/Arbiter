@@ -7,6 +7,7 @@ import {
   Injectable,
   Module,
   NotFoundException,
+  Optional,
   Param,
   Post,
   Query,
@@ -40,6 +41,7 @@ import { AuthModule } from "../auth/auth.module";
 import { AuthService } from "../auth/auth.module";
 import { verifyStellarMessageSignature } from "../auth/auth.module";
 import { PolicyModule, PolicyService } from "../policy/policy.module";
+import { SorobanTxModule, SorobanTxService } from "../stellar/soroban-tx.service";
 
 const VALID_TRANSITIONS: Record<string, string[]> = {
   INTENT_CREATED: ["AUCTION_OPEN", "TIMED_OUT", "REFUNDED"],
@@ -261,6 +263,22 @@ class HitlApproveDto {
   nonce!: string;
 }
 
+class IntentTxBuildDto {
+  @ApiProperty()
+  @IsString()
+  ownerAddress!: string;
+}
+
+class ConfirmIntentDto {
+  @ApiProperty()
+  @IsString()
+  ownerAddress!: string;
+
+  @ApiProperty({ description: "64-hex-char Stellar Soroban transaction hash" })
+  @IsString()
+  txHash!: string;
+}
+
 @Injectable()
 export class IntentsService {
   constructor(
@@ -268,6 +286,7 @@ export class IntentsService {
     private readonly stream: SagaStreamGateway,
     readonly auth: AuthService,
     private readonly policy: PolicyService,
+    @Optional() private readonly soroban?: SorobanTxService,
   ) {}
 
   private async authenticatedCaller(accessToken?: string): Promise<string> {
@@ -598,19 +617,23 @@ export class IntentsService {
           intentId,
           state: "INTENT_CREATED",
           step: "INTENT_CREATED",
-          message: "Intent created and queued for Gear A/B execution",
+          message: process.env.SOROBAN_INTENT_ESCROW_ID
+            ? "Intent recorded; awaiting signed Soroban create_intent confirmation"
+            : "Intent created and queued for Gear A/B execution",
           source: "api",
           observedMs: BigInt(now),
         },
       });
-      await tx.railJob.create({
-        data: {
-          idempotencyKey: `${intentId}:open_auction`,
-          intentId,
-          step: "OPEN_AUCTION",
-          payload: { intentId, destChain: dto.destChain, routeHash: quote.routeHash },
-        },
-      });
+      if (!process.env.SOROBAN_INTENT_ESCROW_ID) {
+        await tx.railJob.create({
+          data: {
+            idempotencyKey: `${intentId}:open_auction`,
+            intentId,
+            step: "OPEN_AUCTION",
+            payload: { intentId, destChain: dto.destChain, routeHash: quote.routeHash },
+          },
+        });
+      }
       return created;
     };
 
@@ -765,6 +788,192 @@ export class IntentsService {
     return this.prisma.hitlTermsApproval.findUniqueOrThrow({ where: { id: approval.id } });
   }
 
+  private intentTimings(intent: {
+    createdAtMs: bigint;
+    auctionDeadlineMs: bigint;
+    fillDeadlineMs: bigint;
+  }) {
+    const ttlSec = Math.round((Number(intent.fillDeadlineMs) - Number(intent.createdAtMs)) / 1000);
+    const auctionDurationSec = Math.round(
+      (Number(intent.auctionDeadlineMs) - Number(intent.createdAtMs)) / 1000,
+    );
+    return { ttlSec, auctionDurationSec };
+  }
+
+  async buildHitlApproveTx(accessToken: string | undefined, intentId: string, dto: IntentTxBuildDto) {
+    const caller = await this.authenticatedCaller(accessToken);
+    if (dto.ownerAddress !== caller) {
+      throw new UnauthorizedException("Owners can only build transactions for themselves");
+    }
+    if (!this.soroban) {
+      throw new Error("SorobanTxService is not available");
+    }
+    const intent = await this.prisma.intent.findUnique({ where: { intentId } });
+    if (!intent) throw new NotFoundException(`Intent ${intentId} not found`);
+    if (intent.ownerAddress !== caller) {
+      throw new UnauthorizedException("Owners can only build transactions for their own intents");
+    }
+    const { ttlSec, auctionDurationSec } = this.intentTimings(intent);
+    const termsHash = this.computeTerms({
+      ownerAddress: intent.ownerAddress,
+      assetId: intent.assetId,
+      destChain: intent.destChain,
+      destRecipientBytes32: intent.destRecipient,
+      amountIn7d: intent.amountIn7d,
+      minOutRaw: intent.minOutRaw,
+      ttlSec,
+      auctionDurationSec,
+    });
+    return this.soroban.buildApproveHitlTx({
+      ownerAddress: intent.ownerAddress,
+      intentId: intent.intentId,
+      termsHash,
+    });
+  }
+
+  async buildCreateIntentTx(accessToken: string | undefined, intentId: string, dto: IntentTxBuildDto) {
+    const caller = await this.authenticatedCaller(accessToken);
+    if (dto.ownerAddress !== caller) {
+      throw new UnauthorizedException("Owners can only build transactions for themselves");
+    }
+    if (!this.soroban) {
+      throw new Error("SorobanTxService is not available");
+    }
+    const intent = await this.prisma.intent.findUnique({ where: { intentId } });
+    if (!intent) throw new NotFoundException(`Intent ${intentId} not found`);
+    if (intent.ownerAddress !== caller) {
+      throw new UnauthorizedException("Owners can only build transactions for their own intents");
+    }
+    if (intent.stellarTxHash) {
+      throw new BadRequestException("Intent is already confirmed on-chain");
+    }
+    if (intent.state !== "INTENT_CREATED") {
+      throw new BadRequestException(`Cannot build create_intent tx in state ${intent.state}`);
+    }
+    const asset = getAssetConfig(intent.assetId);
+    if (!asset || asset.isPermissioned) {
+      throw new BadRequestException(`Unsupported asset for M1 create_intent: ${intent.assetId}`);
+    }
+    const navSnapshot = createSignedNavSnapshot(asset);
+    if (navSnapshot.referencePrice7d !== intent.benchmarkPrice7d) {
+      throw new BadRequestException(
+        "Asset reference price changed since intent creation; request fresh server terms",
+      );
+    }
+    const { ttlSec, auctionDurationSec } = this.intentTimings(intent);
+    return this.soroban.buildCreateIntentTx({
+      intentId: intent.intentId,
+      ownerAddress: intent.ownerAddress,
+      callerAddress: caller,
+      destChain: intent.destChain,
+      destRecipientBytes32: intent.destRecipient,
+      assetId: intent.assetId,
+      venue: intent.venue,
+      issuer: intent.issuer,
+      assetProvenance: intent.assetProvenance,
+      amountIn7d: intent.amountIn7d,
+      minOutRaw: intent.minOutRaw,
+      maxSlippageBps: intent.maxSlippageBps,
+      routeHash: intent.routeHash,
+      auctionDurationSec,
+      ttlSec,
+      nav: navSnapshot,
+    });
+  }
+
+  async confirmIntent(accessToken: string | undefined, intentId: string, dto: ConfirmIntentDto) {
+    const caller = await this.authenticatedCaller(accessToken);
+    if (dto.ownerAddress !== caller) {
+      throw new UnauthorizedException("Owners can only confirm their own intents");
+    }
+    if (!/^[0-9a-fA-F]{64}$/.test(dto.txHash.trim())) {
+      throw new BadRequestException("txHash must be a 64-character hex string");
+    }
+    if (!this.soroban) {
+      throw new Error("SorobanTxService is not available");
+    }
+    const txHash = dto.txHash.trim();
+    const intent = await this.prisma.intent.findUnique({ where: { intentId } });
+    if (!intent) throw new NotFoundException(`Intent ${intentId} not found`);
+    if (intent.ownerAddress !== caller) {
+      throw new UnauthorizedException("Owners can only confirm their own intents");
+    }
+    if (intent.stellarTxHash && intent.stellarTxHash !== txHash) {
+      throw new BadRequestException("Intent is already confirmed with a different transaction");
+    }
+
+    await this.soroban.waitForTransactionSuccess(txHash);
+    const onChain = await this.soroban.readIntentState(caller, intent.intentId);
+    if (!onChain) {
+      throw new BadRequestException("Intent not found on Soroban after transaction confirmation");
+    }
+    if (
+      onChain.owner !== intent.ownerAddress ||
+      onChain.amountIn7d !== intent.amountIn7d ||
+      onChain.minOutRaw !== intent.minOutRaw
+    ) {
+      throw new BadRequestException("On-chain intent does not match recorded intent terms");
+    }
+
+    const nowMs = BigInt(Date.now());
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const saved = await tx.intent.update({
+        where: { intentId: intent.intentId },
+        data: {
+          stellarTxHash: txHash,
+          state: onChain.state,
+          auctionDeadlineMs: BigInt(onChain.auctionDeadlineSec) * 1000n,
+          fillDeadlineMs: BigInt(onChain.fillDeadlineSec) * 1000n,
+          refundDeadlineMs: BigInt(onChain.refundDeadlineSec) * 1000n,
+          updatedAtMs: nowMs,
+        },
+      });
+      await tx.intentEvent.create({
+        data: {
+          intentId: intent.intentId,
+          state: onChain.state,
+          step: "ONCHAIN_ESCROW_LOCKED",
+          txHash,
+          message: `Confirmed Soroban create_intent escrow lock (tx=${txHash}); deadlines synced from chain`,
+          source: "api",
+          observedMs: nowMs,
+        },
+      });
+      if (onChain.state === "INTENT_CREATED") {
+        await tx.railJob.upsert({
+          where: { idempotencyKey: `${intent.intentId}:open_auction` },
+          update: {
+            status: "PENDING",
+            lastError: null,
+            runAfter: new Date(),
+          },
+          create: {
+            idempotencyKey: `${intent.intentId}:open_auction`,
+            intentId: intent.intentId,
+            step: "OPEN_AUCTION",
+            payload: {
+              intentId: intent.intentId,
+              destChain: intent.destChain,
+              routeHash: intent.routeHash,
+            },
+          },
+        });
+      }
+      return saved;
+    });
+
+    this.stream.emitSagaUpdate({
+      intentId: updated.intentId,
+      ownerAddress: updated.ownerAddress,
+      state: updated.state,
+      step: "ONCHAIN_ESCROW_LOCKED",
+      message: `On-chain escrow confirmed (tx=${txHash})`,
+      timestampMs: Number(nowMs),
+    });
+
+    return updated;
+  }
+
   canTransition(from: string, to: string): boolean {
     return VALID_TRANSITIONS[from]?.includes(to) ?? false;
   }
@@ -805,6 +1014,33 @@ export class IntentsController {
     return this.intents.getIntent(id);
   }
 
+  @Post("intents/:id/tx/hitl-build")
+  buildHitlTx(
+    @Param("id") id: string,
+    @Body() dto: IntentTxBuildDto,
+    @Headers("authorization") accessToken?: string,
+  ) {
+    return this.intents.buildHitlApproveTx(accessToken, id, dto);
+  }
+
+  @Post("intents/:id/tx/build")
+  buildCreateTx(
+    @Param("id") id: string,
+    @Body() dto: IntentTxBuildDto,
+    @Headers("authorization") accessToken?: string,
+  ) {
+    return this.intents.buildCreateIntentTx(accessToken, id, dto);
+  }
+
+  @Post("intents/:id/confirm")
+  confirm(
+    @Param("id") id: string,
+    @Body() dto: ConfirmIntentDto,
+    @Headers("authorization") accessToken?: string,
+  ) {
+    return this.intents.confirmIntent(accessToken, id, dto);
+  }
+
   @Post("intents/hitl-approve")
   approve(@Body() dto: HitlApproveDto, @Headers("authorization") accessToken?: string) {
     return this.intents.approveHitl(accessToken, dto);
@@ -821,7 +1057,7 @@ export class IntentsController {
 }
 
 @Module({
-  imports: [AuthModule, PolicyModule],
+  imports: [AuthModule, PolicyModule, SorobanTxModule],
   controllers: [IntentsController],
   providers: [IntentsService],
   exports: [IntentsService],
