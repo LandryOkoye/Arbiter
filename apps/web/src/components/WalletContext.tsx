@@ -29,6 +29,7 @@ interface WalletContextValue {
   error: string | null;
   connect: () => Promise<void>;
   disconnect: () => void;
+  signAuthMessage: (message: string) => Promise<string>;
   signAndSubmitXdr: (unsignedXdr: string, networkPassphrase?: string) => Promise<{ hash: string }>;
 }
 
@@ -122,6 +123,26 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     setError(null);
   }, []);
 
+  const signAuthMessage = useCallback(
+    async (message: string) => {
+      if (!address) {
+        throw new Error("Connect Freighter wallet first");
+      }
+      const res = await signMessage(message, { address });
+      if (res.error || !res.signedMessage) {
+        throw new Error(res.error ?? "Message signing rejected in Freighter");
+      }
+      if (typeof res.signedMessage === "string") {
+        return res.signedMessage;
+      }
+      const bytes = new Uint8Array(res.signedMessage);
+      let binary = "";
+      for (const byte of bytes) binary += String.fromCharCode(byte);
+      return btoa(binary);
+    },
+    [address],
+  );
+
   const signAndSubmitXdr = useCallback(
     async (unsignedXdr: string, networkPassphrase = STELLAR_NETWORK_PASSPHRASE) => {
       if (!address) {
@@ -154,6 +175,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
         error,
         connect,
         disconnect,
+        signAuthMessage,
         signAndSubmitXdr,
       }}
     >

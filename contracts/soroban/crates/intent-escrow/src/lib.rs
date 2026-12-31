@@ -16,10 +16,12 @@ pub trait PolicyInterface {
         env: Env,
         owner: Address,
         caller: Address,
+        intent_id: BytesN<32>,
         summary: IntentSummary,
         nav: NavSnapshot,
     ) -> PolicyCheckResult;
-    fn is_hitl_approved(env: Env, owner: Address, intent_id: BytesN<32>) -> bool;
+    fn is_hitl_approved(env: Env, owner: Address, intent_id: BytesN<32>, terms_hash: BytesN<32>) -> bool;
+    fn consume_hitl(env: Env, owner: Address, intent_id: BytesN<32>, terms_hash: BytesN<32>) -> Result<(), ArbiterError>;
     fn record_commitment(
         env: Env,
         owner: Address,
@@ -167,8 +169,8 @@ pub struct CreateIntentParams {
     pub issuer: String,
     pub asset_provenance: AssetProvenance,
     pub amount_in_7d: i128,
-    pub benchmark_price_7d: i128,
     pub min_out_raw: i128,
+    pub benchmark_price_7d: i128,
     pub max_slippage_bps: u32,
     pub route_hash: BytesN<32>,
     pub auction_duration_sec: u64,
@@ -282,6 +284,59 @@ fn transition(from: SagaState, to: SagaState) -> Result<(), ArbiterError> {
         return Err(ArbiterError::InvalidStateTransition);
     }
     Ok(())
+}
+
+/// Canonical terms hash bound to a HITL approval. Encoded identically off-chain so the API can
+/// recompute it from the request and never trust a client-supplied hash.
+fn compute_terms_hash(
+    env: &Env,
+    owner: &Address,
+    asset_id: &String,
+    dest_chain: &String,
+    dest_recipient: &BytesN<32>,
+    amount_in_7d: &i128,
+    min_out_raw: &i128,
+    ttl_sec: &u64,
+    auction_duration_sec: &u64,
+) -> BytesN<32> {
+    let mut buf: [u8; 512] = [0; 512];
+    let mut pos: usize = 0;
+
+    let owner_str = owner.to_string();
+    let owner_bytes = owner_str.to_bytes();
+    let n = owner_bytes.len() as usize;
+    buf[pos] = n as u8;
+    pos += 1;
+    owner_bytes.copy_into_slice(&mut buf[pos..pos + n]);
+    pos += n;
+
+    let push_str = |buf: &mut [u8; 512], pos: &mut usize, s: &String| {
+        let b = s.to_bytes();
+        let n = b.len() as usize;
+        buf[*pos] = n as u8;
+        *pos += 1;
+        b.copy_into_slice(&mut buf[*pos..*pos + n]);
+        *pos += n;
+    };
+
+    push_str(&mut buf, &mut pos, asset_id);
+    push_str(&mut buf, &mut pos, dest_chain);
+
+    let dr = dest_recipient.to_array();
+    buf[pos..pos + 32].copy_from_slice(&dr);
+    pos += 32;
+
+    for v in [amount_in_7d.to_be_bytes(), min_out_raw.to_be_bytes()] {
+        buf[pos..pos + 16].copy_from_slice(&v);
+        pos += 16;
+    }
+    buf[pos..pos + 8].copy_from_slice(&ttl_sec.to_be_bytes());
+    pos += 8;
+    buf[pos..pos + 8].copy_from_slice(&auction_duration_sec.to_be_bytes());
+    pos += 8;
+
+    let payload = Bytes::from_slice(env, &buf[..pos]);
+    env.crypto().keccak256(&payload).into()
 }
 
 #[contractimpl]
@@ -503,18 +558,34 @@ impl IntentEscrowContract {
 
         let d = deps(&env)?;
         let policy = PolicyClient::new(&env, &d.policy);
+        let terms_hash = compute_terms_hash(
+            &env,
+            &params.owner,
+            &params.asset_id,
+            &params.dest_chain,
+            &params.dest_recipient,
+            &params.amount_in_7d,
+            &params.min_out_raw,
+            &params.ttl_sec,
+            &params.auction_duration_sec,
+        );
+        let summary = IntentSummary {
+            asset_id: params.asset_id.clone(),
+            dest_chain: params.dest_chain.clone(),
+            dest_recipient: params.dest_recipient.clone(),
+            venue: params.venue,
+            issuer: params.issuer,
+            amount_in_7d: params.amount_in_7d,
+            min_out_raw: params.min_out_raw,
+            max_slippage_bps: params.max_slippage_bps,
+                compliance_approved: params.compliance_approved,
+            terms_hash: terms_hash.clone(),
+        };
         let check = policy.validate_intent(
             &params.owner,
             &params.caller,
-            &IntentSummary {
-                asset_id: params.asset_id.clone(),
-                dest_chain: params.dest_chain.clone(),
-                venue: params.venue,
-                issuer: params.issuer,
-                amount_in_7d: params.amount_in_7d,
-                max_slippage_bps: params.max_slippage_bps,
-                compliance_approved: params.compliance_approved,
-            },
+            &params.intent_id,
+            &summary,
             &params.nav,
         );
         if !check.allowed {
@@ -530,11 +601,17 @@ impl IntentEscrowContract {
                 1016 => ArbiterError::ComplianceBlocked,
                 1019 => ArbiterError::StaleOracleSnapshot,
                 1020 => ArbiterError::ChainNotSupported,
+                1031 => ArbiterError::DestinationNotApproved,
+                1034 => ArbiterError::HitlNotApproved,
                 _ => ArbiterError::Unauthorized,
             });
         }
-        if check.requires_hitl && !policy.is_hitl_approved(&params.owner, &params.intent_id) {
-            return Err(ArbiterError::HitlApprovalRequired);
+        if check.requires_hitl {
+            if let Ok(Ok(())) = policy.try_consume_hitl(&params.owner, &params.intent_id, &terms_hash)
+            {
+            } else {
+                return Err(ArbiterError::HitlNotApproved);
+            }
         }
 
         let vault = VaultClient::new(&env, &d.vault);
@@ -1020,6 +1097,7 @@ mod tests {
                 approved_venues: vec![&env, String::from_str(&env, "uniswap-v3")],
                 approved_issuers: vec![&env, String::from_str(&env, "backed")],
                 approved_chains: vec![&env, String::from_str(&env, "base-sepolia")],
+                approved_recipients: vec![&env, b32(&env, 0x33)],
                 compliance_mode: arbiter_common::ComplianceMode::Permissionless,
                 paused: false,
                 updated_at_sec: 0,
@@ -1106,8 +1184,8 @@ mod tests {
             issuer: String::from_str(env, "backed"),
             asset_provenance: AssetProvenance::Canonical,
             amount_in_7d: amount_7d,
-            benchmark_price_7d: 200_000_000,
             min_out_raw: 1_000_000,
+            benchmark_price_7d: 200_000_000,
             max_slippage_bps: 50,
             route_hash: BytesN::from_array(env, &[9u8; 32]),
             auction_duration_sec: 30,
@@ -1227,14 +1305,19 @@ mod tests {
             f.escrow.open_auction(&id);
         }
 
+        let intent_id = BytesN::from_array(&f.env, &[5u8; 32]);
+        let terms_hash = BytesN::from_array(&f.env, &[0u8; 32]);
         let summary = IntentSummary {
             asset_id: String::from_str(&f.env, "bAAPL"),
             dest_chain: String::from_str(&f.env, "base-sepolia"),
+            dest_recipient: b32(&f.env, 0x33),
             venue: String::from_str(&f.env, "uniswap-v3"),
             issuer: String::from_str(&f.env, "backed"),
             amount_in_7d: 3_900_000_000,
+            min_out_raw: 1_000_000,
             max_slippage_bps: 50,
             compliance_approved: false,
+            terms_hash,
         };
         let nav = NavSnapshot {
             asset_id: String::from_str(&f.env, "bAAPL"),
@@ -1243,7 +1326,7 @@ mod tests {
             peg_drift_bps: 10,
             observed_at_sec: f.env.ledger().timestamp(),
         };
-        let committed = f.policy.validate_intent(&f.owner, &f.owner, &summary, &nav);
+        let committed = f.policy.validate_intent(&f.owner, &f.owner, &intent_id, &summary, &nav);
         assert!(!committed.allowed);
         assert_eq!(committed.error_code, ArbiterError::ExposureCapExceeded as u32);
 
@@ -1260,7 +1343,7 @@ mod tests {
             observed_at_sec: f.env.ledger().timestamp(),
             ..nav
         };
-        let released = f.policy.validate_intent(&f.owner, &f.owner, &summary, &released_nav);
+        let released = f.policy.validate_intent(&f.owner, &f.owner, &intent_id, &summary, &released_nav);
         assert!(released.allowed);
     }
 
@@ -1335,9 +1418,36 @@ mod tests {
         let res = f.escrow.try_create_intent(&params);
         assert!(res.is_err());
 
-        f.policy.approve_hitl(&f.owner, &id);
+        // Correct terms hash: approval is consumed atomically with creation.
+        let terms_hash = compute_terms_hash(
+            &f.env,
+            &f.owner,
+            &params.asset_id,
+            &params.dest_chain,
+            &params.dest_recipient,
+            &params.amount_in_7d,
+            &params.min_out_raw,
+            &params.ttl_sec,
+            &params.auction_duration_sec,
+        );
+        f.policy.approve_hitl(&f.owner, &id, &terms_hash);
         f.escrow.create_intent(&params);
-        assert_eq!(f.escrow.get_intent(&id).unwrap().state, SagaState::IntentCreated);
+        assert_eq!(
+            f.escrow.get_intent(&id).unwrap().state,
+            SagaState::IntentCreated
+        );
+
+        // Consumed once: a new intent cannot reuse the same approval.
+        let params2 = make_params(&f.env, &f.owner, 4, 4_500_000_000);
+        assert!(f.escrow.try_create_intent(&params2).is_err());
+        assert!(f.escrow.get_intent(&params2.intent_id).is_none());
+
+        // Terms mismatch: a different amount hashes differently, so the stored approval
+        // (bound to the first intent's terms) does not authorize the second intent.
+        let params3 = make_params(&f.env, &f.owner, 5, 5_000_000_000);
+        let id3 = params3.intent_id.clone();
+        assert!(f.escrow.try_create_intent(&params3).is_err());
+        assert!(f.escrow.get_intent(&id3).is_none());
     }
 
     #[test]
@@ -1971,5 +2081,69 @@ mod tests {
         f.escrow.settle_intent(&payload);
         assert_eq!(f.escrow.get_intent(&id1).unwrap().state, SagaState::Settled);
         assert_eq!(f.ledger.get_record(&id1).unwrap().realized_out_7d, 10_500_000);
+    }
+
+    #[test]
+    fn test_filler_removed_after_dispatch_still_settles() {
+        let f = setup();
+        let params = make_params(&f.env, &f.owner, 50, 1_000_000_000);
+        let id = params.intent_id.clone();
+        f.escrow.create_intent(&params);
+        f.escrow.open_auction(&id);
+
+        // Dispatch with filler 0x44.
+        f.escrow.select_solver_and_dispatch(
+            &id,
+            &String::from_str(&f.env, "solver-alpha"),
+            &1_050_000,
+            &b32(&f.env, 0x44),
+        );
+
+        let before = f.escrow.get_intent(&id).unwrap();
+        assert_eq!(before.expected_filler, b32(&f.env, 0x44));
+        assert_eq!(before.state, SagaState::LegDispatched);
+
+        // Remove the filler from the solver's allowlist after dispatch.
+        f.escrow.set_solver_registration(
+            &String::from_str(&f.env, "solver-alpha"),
+            &f.solver,
+            &vec![&f.env], // no allowed fillers
+        );
+
+        // The already-dispatched intent still settles with the stored filler.
+        let mut proof = valid_gear_a_proof(&f.env, &id);
+        proof.amount_in_6d = 100_000_000;
+        let payload = encode_fill_proof(&f.env, &proof).unwrap();
+        f.escrow.settle_intent(&payload);
+        assert_eq!(f.escrow.get_intent(&id).unwrap().state, SagaState::Settled);
+        assert_eq!(f.ledger.get_record(&id).unwrap().realized_out_7d, 10_500_000);
+    }
+
+    #[test]
+    fn test_compute_terms_hash_matches_shared_vector() {
+        let env = Env::default();
+        let owner = Address::from_string(&String::from_str(
+            &env,
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+        ));
+        let terms_hash = compute_terms_hash(
+            &env,
+            &owner,
+            &String::from_str(&env, "bAAPL"),
+            &String::from_str(&env, "base-sepolia"),
+            &b32(&env, 0x33),
+            &2_000_000_000,
+            &1_000_000,
+            &300,
+            &30,
+        );
+        let expected_hex = "70834e5f4cf4cf114504e28400b189150dce2797ce9c1ea60c6d68e90e6a12f0";
+        let mut expected_bytes = [0u8; 32];
+        for i in 0..32 {
+            expected_bytes[i] =
+                u8::from_str_radix(&expected_hex[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        let expected = BytesN::from_array(&env, &expected_bytes);
+        assert_eq!(terms_hash, expected);
     }
 }

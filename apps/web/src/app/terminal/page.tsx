@@ -28,6 +28,25 @@ import {
   type FlowRangeKey,
 } from "@/lib/demo-data";
 
+interface ServerTermsResponse {
+  terms: {
+    ownerAddress: string;
+    assetId: string;
+    destChain: string;
+    destRecipient: string;
+    amountIn7d: string;
+    minOutRaw: string;
+    ttlSec: number;
+    auctionDurationSec: number;
+  };
+  termsHash: string;
+  minOutRaw: string;
+  requiresHitl: boolean;
+  nonce: string | null;
+  expiresAtMs: number | null;
+  signingMessage: string | null;
+}
+
 const METRIC_LABELS: Record<FlowMetricKey, string> = {
   NOTIONAL: "Volume",
   SOLVER_A: "Gear A",
@@ -113,6 +132,8 @@ export default function TerminalPage() {
   const [sagaState, setSagaState] = useState<SagaState>("INTENT_CREATED");
   const [running, setRunning] = useState(false);
   const [submitNote, setSubmitNote] = useState<string | null>(null);
+  const [destRecipient, setDestRecipient] = useState("");
+  const [serverTerms, setServerTerms] = useState<ServerTermsResponse | null>(null);
 
   const [flowMetric, setFlowMetric] = useState<FlowMetricKey>("NOTIONAL");
   const [flowRange, setFlowRange] = useState<FlowRangeKey>("WEEKLY");
@@ -130,10 +151,20 @@ export default function TerminalPage() {
     };
   }, []);
 
+  useEffect(() => {
+    setServerTerms(null);
+  }, [asset, amount, slippage, destRecipient, wallet.address]);
+
   const amountNum = Number(amount || "0");
   const slippageNum = Number(slippage || "0");
   const requiresHitl = amountNum >= 2000;
-  const allowed = amountNum > 0 && amountNum <= 5000 && slippageNum >= 0 && slippageNum <= 100;
+  const approvalRequired = serverTerms ? serverTerms.requiresHitl : requiresHitl;
+  const allowed =
+    amountNum > 0 &&
+    amountNum <= 5000 &&
+    slippageNum >= 0 &&
+    slippageNum <= 100 &&
+    /^0x[0-9a-fA-F]{40}$/.test(destRecipient);
   const refPrice = asset === "bCSPX" ? 580 : 200;
   const expectedShares = amountNum > 0 ? ((amountNum * 0.9975) / refPrice).toFixed(4) : "0.0000";
 
@@ -142,6 +173,9 @@ export default function TerminalPage() {
   if (amountNum > 5000) violations.push("Exceeds policy passport max trade size ($5,000.00)");
   if (slippageNum < 0) violations.push("Slippage bps cannot be negative");
   if (slippageNum > 100) violations.push("Slippage exceeds policy passport cap (100 bps)");
+  if (destRecipient && !/^0x[0-9a-fA-F]{40}$/.test(destRecipient)) {
+    violations.push("Destination recipient must be a valid EVM address");
+  }
 
   const flowPoints = DEMO_FLOW_SERIES[flowRange][flowMetric];
   const rawMax = Math.max(...flowPoints.map((p) => p.value), 1);
@@ -209,24 +243,66 @@ export default function TerminalPage() {
     if (!allowed || running) return;
     setSubmitNote(null);
 
+    const headers: Record<string, string> = {};
+    if (wallet.accessToken) {
+      headers["Authorization"] = `Bearer ${wallet.accessToken}`;
+    }
+
+    const trade = {
+      ownerAddress: wallet.address ?? "",
+      destChain: "base-sepolia",
+      destRecipient,
+      assetId: asset,
+      amountIn7d: String(Math.round(amountNum * 1e7)),
+      maxSlippageBps: slippageNum,
+    };
+
     if (wallet.apiOnline && wallet.address) {
       setRunning(true);
       try {
+        if (!serverTerms) {
+          const terms = await apiFetch<ServerTermsResponse>("/v1/intents/terms", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...headers },
+            body: JSON.stringify(trade),
+          });
+          setServerTerms(terms);
+          setSubmitNote(
+            `Server terms received. termsHash ${terms.termsHash.slice(0, 16)}… minOutRaw ${terms.minOutRaw}`,
+          );
+          setRunning(false);
+          return;
+        }
+
+        if (serverTerms.requiresHitl) {
+          if (!serverTerms.signingMessage || !serverTerms.nonce) {
+            throw new Error("Server terms missing HITL signing challenge");
+          }
+          const signature = await wallet.signAuthMessage(serverTerms.signingMessage);
+          await apiFetch<{ signature: string }>("/v1/intents/hitl-approve", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...headers },
+            body: JSON.stringify({
+              ownerAddress: wallet.address,
+              signature,
+              termsHash: serverTerms.termsHash,
+              nonce: serverTerms.nonce,
+            }),
+          });
+        }
+
         const created = await apiFetch<{ intentId: string; state: SagaState }>("/v1/intents", {
           method: "POST",
+          headers: { "Content-Type": "application/json", ...headers },
           body: JSON.stringify({
-            ownerAddress: wallet.address,
-            destChain: "base-sepolia",
-            destRecipient: "0xbDD5A7a963EcA056f5A416268B1C2AC833E3e432",
-            assetId: asset,
+            ...trade,
             venue: "mock-rwa",
             issuer: "backed",
-            amountIn7d: String(Math.round(amountNum * 1e7)),
-            maxSlippageBps: slippageNum,
           }),
         });
         setSagaState(created.state);
         setSubmitNote(`Queued intent ${created.intentId.slice(0, 14)}… in Postgres and WebSocket stream`);
+        setServerTerms(null);
       } catch (err) {
         setSubmitNote(`Intent error: ${(err as Error).message}`);
       } finally {
@@ -279,8 +355,8 @@ export default function TerminalPage() {
             </button>
           </div>
           <div className="t-toolbar-meta mono">
-            <span className="t-status-dot ok" />
-            <span>P30 · Two-gear router</span>
+            <span className="t-status-dot warn" />
+            <span>P30 · Two-gear router · Demo data</span>
           </div>
         </div>
 
@@ -461,26 +537,36 @@ export default function TerminalPage() {
                   <option value="bCSPX">bCSPX — Backed S&amp;P 500 (Base Sepolia)</option>
                 </select>
               </div>
-              <div className="grid-2">
-                <div className="field">
-                  <label htmlFor="amount-input">Spend (USDC)</label>
-                  <input
-                    id="amount-input"
-                    className="input mono"
-                    value={amount}
-                    onChange={(e) => setAmount(e.target.value)}
-                  />
+                <div className="grid-2">
+                  <div className="field">
+                    <label htmlFor="amount-input">Spend (USDC)</label>
+                    <input
+                      id="amount-input"
+                      className="input mono"
+                      value={amount}
+                      onChange={(e) => setAmount(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="slippage-input">Max slippage (bps)</label>
+                    <input
+                      id="slippage-input"
+                      className="input mono"
+                      value={slippage}
+                      onChange={(e) => setSlippage(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="dest-recipient-input">Destination recipient</label>
+                    <input
+                      id="dest-recipient-input"
+                      className="input mono"
+                      value={destRecipient}
+                      onChange={(e) => setDestRecipient(e.target.value)}
+                      placeholder="0x..."
+                    />
+                  </div>
                 </div>
-                <div className="field">
-                  <label htmlFor="slippage-input">Max slippage (bps)</label>
-                  <input
-                    id="slippage-input"
-                    className="input mono"
-                    value={slippage}
-                    onChange={(e) => setSlippage(e.target.value)}
-                  />
-                </div>
-              </div>
               <div className="field" style={{ marginBottom: 0 }}>
                 <label htmlFor="gear-select">Execution gear</label>
                 <select
@@ -558,8 +644,26 @@ export default function TerminalPage() {
               </div>
 
               <RiskCheckCard
-                result={{ allowed, requiresHitl, violations, checkedAtMs: Date.now() }}
+                result={{ allowed, requiresHitl: approvalRequired, violations, checkedAtMs: Date.now() }}
               />
+
+              {serverTerms && (
+                <div className="card-subtle" aria-label="Server terms" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div className="muted">Server terms</div>
+                  <div className="mono" style={{ fontSize: 12, wordBreak: "break-all" }}>
+                    <div>minOutRaw: {serverTerms.minOutRaw}</div>
+                    <div>termsHash: {serverTerms.termsHash}</div>
+                    <div>recipient: {serverTerms.terms.destRecipient}</div>
+                    <div>amountIn7d: {serverTerms.terms.amountIn7d}</div>
+                    <div>ttlSec: {serverTerms.terms.ttlSec} · auction: {serverTerms.terms.auctionDurationSec}s</div>
+                    <div>requiresHitl: {String(serverTerms.requiresHitl)}</div>
+                    {serverTerms.nonce && <div>nonce: {serverTerms.nonce}</div>}
+                    {serverTerms.expiresAtMs && (
+                      <div>expires: {new Date(serverTerms.expiresAtMs).toISOString()}</div>
+                    )}
+                  </div>
+                </div>
+              )}
 
               <button
                 type="button"
@@ -571,10 +675,12 @@ export default function TerminalPage() {
                 {running
                   ? "Executing async saga"
                   : wallet.apiOnline && wallet.address
-                    ? requiresHitl
-                      ? "Approve and create intent"
-                      : "Create intent"
-                    : requiresHitl
+                    ? !serverTerms
+                      ? "Fetch server terms"
+                      : serverTerms.requiresHitl
+                        ? "Sign terms and submit"
+                        : "Submit intent"
+                    : approvalRequired
                       ? "Approve and simulate saga"
                       : "Simulate saga"}
               </button>

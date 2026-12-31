@@ -73,6 +73,7 @@ model PolicyMirror {
   approvedChains        String[]
   complianceMode        ComplianceMode @default(PERMISSIONLESS)
   delegatedAgents       Json           @default("[]")
+  approvedRecipients    Json           @default("[]")
   paused                Boolean        @default(false)
   updatedAtMs           BigInt
   createdAt             DateTime       @default(now())
@@ -147,6 +148,7 @@ model IntentEvent {
 model Solver {
   id           String      @id @default(cuid())
   label        String      @unique
+  ownerAddress String      @unique
   payoutAddr   String
   evmAddr      String
   active       Boolean     @default(true)
@@ -181,10 +183,28 @@ model HitlApproval {
   intent       Intent   @relation(fields: [intentId], references: [intentId], onDelete: Cascade)
   ownerAddress String
   signature    String
+  termsHash    String?
+  used         Boolean  @default(false)
+  usedAtMs     BigInt?
   approvedAtMs BigInt
   createdAt    DateTime @default(now())
 
   @@unique([intentId, ownerAddress])
+}
+
+model HitlTermsApproval {
+  id           String   @id @default(cuid())
+  termsHash    String
+  ownerAddress String
+  nonce        String   @unique
+  signature    String?
+  expiresAtMs  BigInt
+  used         Boolean  @default(false)
+  approvedAtMs BigInt?
+  usedAtMs     BigInt?
+  createdAt    DateTime @default(now())
+
+  @@index([termsHash, ownerAddress, used])
 }
 
 model CorporateAction {

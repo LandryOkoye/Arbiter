@@ -2,7 +2,7 @@
 
 use arbiter_common::{
     extend_instance_ttl, extend_persistent_ttl, extend_temp_ttl, ArbiterError, ComplianceMode,
-    IntentSummary, NavSnapshot, PolicyCheckResult,
+    HitlRecord, IntentSummary, NavSnapshot, PolicyCheckResult,
 };
 use soroban_sdk::{contract, contractevent, contractimpl, contracttype, Address, BytesN, Env, String, Vec};
 
@@ -20,6 +20,7 @@ pub struct PolicyConfig {
     pub approved_venues: Vec<String>,
     pub approved_issuers: Vec<String>,
     pub approved_chains: Vec<String>,
+    pub approved_recipients: Vec<BytesN<32>>,
     pub compliance_mode: ComplianceMode,
     pub paused: bool,
     pub updated_at_sec: u64,
@@ -41,7 +42,7 @@ pub enum PolicyDataKey {
     Exposure(Address, String),
     DailyVol(Address),
     DelegatedAgent(Address, Address), // (owner, agent) -> expires_at_sec
-    HitlApproval(BytesN<32>),         // Temporary: intent_id -> approved bool
+    HitlApproval(Address, BytesN<32>), // Temporary: (owner, intent_id) -> terms hash
 }
 
 #[contractevent]
@@ -69,6 +70,18 @@ pub struct PolicyPassportContract;
 fn contains_str(list: &Vec<String>, item: &String) -> bool {
     if list.is_empty() {
         return true;
+    }
+    for v in list.iter() {
+        if v == *item {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_bytes32(list: &Vec<BytesN<32>>, item: &BytesN<32>) -> bool {
+    if list.is_empty() {
+        return false;
     }
     for v in list.iter() {
         if v == *item {
@@ -128,6 +141,72 @@ impl PolicyPassportContract {
         Ok(())
     }
 
+    /// Owner signs off on a specific intent terms hash. Stored temporarily and consumed once.
+    /// Keyed by (owner, intent_id) so an approval from any other address never counts.
+    pub fn approve_hitl(
+        env: Env,
+        owner: Address,
+        intent_id: BytesN<32>,
+        terms_hash: BytesN<32>,
+    ) -> Result<(), ArbiterError> {
+        owner.require_auth();
+        let key = PolicyDataKey::HitlApproval(owner.clone(), intent_id.clone());
+        if env.storage().temporary().has(&key) {
+            return Err(ArbiterError::HitlAlreadyUsed);
+        }
+        env.storage()
+            .temporary()
+            .set(&key, &HitlRecord { terms_hash });
+        extend_temp_ttl(&env, &key);
+        extend_instance_ttl(&env);
+
+        HitlApprovedEvent { owner, intent_id }.publish(&env);
+        Ok(())
+    }
+
+    /// Read-only check that a HITL approval exists for the exact (owner, intent_id) and terms hash,
+    /// and has not been consumed.
+    pub fn is_hitl_approved(
+        env: Env,
+        owner: Address,
+        intent_id: BytesN<32>,
+        terms_hash: BytesN<32>,
+    ) -> bool {
+        let key = PolicyDataKey::HitlApproval(owner.clone(), intent_id.clone());
+        match env.storage().temporary().get::<_, HitlRecord>(&key) {
+            Some(record) => record.terms_hash == terms_hash,
+            None => false,
+        }
+    }
+
+    /// Consume a HITL approval once. Requires the coordinator's auth. Returns `HitlNotApproved`
+    /// if missing or terms hash mismatch.
+    pub fn consume_hitl(
+        env: Env,
+        owner: Address,
+        intent_id: BytesN<32>,
+        terms_hash: BytesN<32>,
+    ) -> Result<(), ArbiterError> {
+        let coordinator: Address = env
+            .storage()
+            .instance()
+            .get(&PolicyDataKey::Coordinator)
+            .ok_or(ArbiterError::NotInitialized)?;
+        coordinator.require_auth();
+        let key = PolicyDataKey::HitlApproval(owner.clone(), intent_id.clone());
+        let record = env
+            .storage()
+            .temporary()
+            .get::<_, HitlRecord>(&key)
+            .ok_or(ArbiterError::HitlNotApproved)?;
+        if record.terms_hash != terms_hash {
+            return Err(ArbiterError::HitlTermsMismatch);
+        }
+        env.storage().temporary().remove(&key);
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
     pub fn get_policy(env: Env, owner: Address) -> Option<PolicyConfig> {
         let key = PolicyDataKey::Policy(owner);
         env.storage().persistent().get(&key)
@@ -167,31 +246,12 @@ impl PolicyPassportContract {
         false
     }
 
-    /// Owner signs off on an intent exceeding `hitl_threshold_7d` (stored in Temporary storage).
-    pub fn approve_hitl(env: Env, owner: Address, intent_id: BytesN<32>) -> Result<(), ArbiterError> {
-        owner.require_auth();
-        let key = PolicyDataKey::HitlApproval(intent_id.clone());
-        env.storage().temporary().set(&key, &owner);
-        extend_temp_ttl(&env, &key);
-        extend_instance_ttl(&env);
-
-        HitlApprovedEvent { owner, intent_id }.publish(&env);
-        Ok(())
-    }
-
-    pub fn is_hitl_approved(env: Env, owner: Address, intent_id: BytesN<32>) -> bool {
-        let key = PolicyDataKey::HitlApproval(intent_id);
-        match env.storage().temporary().get::<_, Address>(&key) {
-            Some(approver) => approver == owner,
-            None => false,
-        }
-    }
-
     /// Public read-only validation callable by Arbiter AND external AI agents/bots.
     pub fn validate_intent(
         env: Env,
         owner: Address,
         caller: Address,
+        intent_id: BytesN<32>,
         summary: IntentSummary,
         nav: NavSnapshot,
     ) -> PolicyCheckResult {
@@ -209,6 +269,14 @@ impl PolicyPassportContract {
                 allowed: false,
                 requires_hitl: false,
                 error_code: ArbiterError::Paused as u32,
+            };
+        }
+
+        if caller != owner && !contains_bytes32(&policy.approved_recipients, &summary.dest_recipient) {
+            return PolicyCheckResult {
+                allowed: false,
+                requires_hitl: false,
+                error_code: ArbiterError::DestinationNotApproved as u32,
             };
         }
 
@@ -320,7 +388,7 @@ impl PolicyPassportContract {
         }
 
         // Daily rolling volume check
-        let vol_key = PolicyDataKey::DailyVol(owner);
+        let vol_key = PolicyDataKey::DailyVol(owner.clone());
         let vol: DailyVolume = env.storage().persistent().get(&vol_key).unwrap_or(DailyVolume {
             window_start_sec: now,
             spent_7d: 0,
@@ -352,6 +420,14 @@ impl PolicyPassportContract {
 
         let requires_hitl =
             policy.hitl_threshold_7d > 0 && summary.amount_in_7d >= policy.hitl_threshold_7d;
+
+        if requires_hitl && !Self::is_hitl_approved(env.clone(), owner.clone(), intent_id, summary.terms_hash) {
+            return PolicyCheckResult {
+                allowed: false,
+                requires_hitl: true,
+                error_code: ArbiterError::HitlNotApproved as u32,
+            };
+        }
 
         PolicyCheckResult {
             allowed: true,
@@ -439,6 +515,12 @@ mod tests {
     use super::*;
     use soroban_sdk::{testutils::Address as _, vec};
 
+    fn b32(env: &Env, byte: u8) -> BytesN<32> {
+        let mut arr = [0u8; 32];
+        arr[12..].copy_from_slice(&[byte; 20]);
+        BytesN::from_array(env, &arr)
+    }
+
     #[test]
     fn test_policy_guardrails_hitl_and_compliance() {
         let env = Env::default();
@@ -467,20 +549,26 @@ mod tests {
                 approved_venues: vec![&env, String::from_str(&env, "uniswap-v3")],
                 approved_issuers: vec![&env, String::from_str(&env, "backed")],
                 approved_chains: vec![&env, String::from_str(&env, "base-sepolia")],
+                approved_recipients: vec![&env, b32(&env, 0x33)],
                 compliance_mode: ComplianceMode::Permissionless,
                 paused: false,
                 updated_at_sec: 0,
             },
         );
 
+        let intent_id = BytesN::from_array(&env, &[7u8; 32]);
+        let terms_hash = BytesN::from_array(&env, &[8u8; 32]);
         let summary = IntentSummary {
             asset_id: String::from_str(&env, "bAAPL"),
             dest_chain: String::from_str(&env, "base-sepolia"),
+            dest_recipient: b32(&env, 0x33),
             venue: String::from_str(&env, "uniswap-v3"),
             issuer: String::from_str(&env, "backed"),
             amount_in_7d: 3_000_000_000,
+            min_out_raw: 1_000_000,
             max_slippage_bps: 50,
             compliance_approved: false,
+            terms_hash: terms_hash.clone(),
         };
         let nav = NavSnapshot {
             asset_id: String::from_str(&env, "bAAPL"),
@@ -490,23 +578,46 @@ mod tests {
             observed_at_sec: env.ledger().timestamp(),
         };
 
-        // Unauthorized bot fails
-        let r_unauth = client.validate_intent(&owner, &bot, &summary, &nav);
+        let summary_unapproved = IntentSummary {
+            dest_recipient: b32(&env, 0x99),
+            ..summary.clone()
+        };
+        let r_unauth = client.validate_intent(&owner, &bot, &intent_id, &summary_unapproved, &nav);
         assert!(!r_unauth.allowed);
-        assert_eq!(r_unauth.error_code, ArbiterError::Unauthorized as u32);
+        assert_eq!(r_unauth.error_code, ArbiterError::DestinationNotApproved as u32);
 
-        // Authorized bot passes with HITL required
+        // Authorized bot passes with an approved recipient and HITL required once approved
         client.authorize_agent(&owner, &bot, &(env.ledger().timestamp() + 3600));
-        let r_ok = client.validate_intent(&owner, &bot, &summary, &nav);
+        let summary_approved = IntentSummary {
+            dest_recipient: b32(&env, 0x33),
+            ..summary.clone()
+        };
+        client.approve_hitl(&owner, &intent_id, &terms_hash);
+        let r_ok = client.validate_intent(&owner, &bot, &intent_id, &summary_approved, &nav);
         assert!(r_ok.allowed);
         assert!(r_ok.requires_hitl);
+
+        // HITL approval is bound to the exact terms hash and usable once
+        assert!(client.is_hitl_approved(&owner, &intent_id, &terms_hash));
+        let wrong_hash = BytesN::from_array(&env, &[9u8; 32]);
+        assert!(!client.is_hitl_approved(&owner, &intent_id, &wrong_hash));
+        let consume_wrong = client.try_consume_hitl(&owner, &intent_id, &wrong_hash);
+        assert!(consume_wrong.is_err());
+        client.consume_hitl(&owner, &intent_id, &terms_hash);
+        assert!(!client.is_hitl_approved(&owner, &intent_id, &terms_hash));
+        assert!(client.try_consume_hitl(&owner, &intent_id, &terms_hash).is_err());
+
+        // Consumed HITL makes validation fail even though all other checks pass
+        let r_consumed = client.validate_intent(&owner, &bot, &intent_id, &summary_approved, &nav);
+        assert!(!r_consumed.allowed);
+        assert_eq!(r_consumed.error_code, ArbiterError::HitlNotApproved as u32);
 
         // Peg drift circuit breaker triggers
         let bad_nav = NavSnapshot {
             peg_drift_bps: 90,
             ..nav.clone()
         };
-        let r_drift = client.validate_intent(&owner, &bot, &summary, &bad_nav);
+        let r_drift = client.validate_intent(&owner, &bot, &intent_id, &summary, &bad_nav);
         assert!(!r_drift.allowed);
         assert_eq!(r_drift.error_code, ArbiterError::PegDriftExceeded as u32);
 
@@ -514,8 +625,58 @@ mod tests {
         let mut p = client.get_policy(&owner).unwrap();
         p.compliance_mode = ComplianceMode::Permissioned;
         client.set_policy(&owner, &p);
-        let r_comp = client.validate_intent(&owner, &bot, &summary, &nav);
+        let r_comp = client.validate_intent(&owner, &bot, &intent_id, &summary, &nav);
         assert!(!r_comp.allowed);
         assert_eq!(r_comp.error_code, ArbiterError::ComplianceBlocked as u32);
+    }
+
+    #[test]
+    fn test_hitl_keyed_by_owner_and_intent() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let id = env.register(PolicyPassportContract, ());
+        let client = PolicyPassportContractClient::new(&env, &id);
+
+        let admin = Address::generate(&env);
+        let coordinator = Address::generate(&env);
+        let owner_a = Address::generate(&env);
+        let owner_b = Address::generate(&env);
+
+        client.init(&admin, &coordinator);
+        client.set_policy(
+            &owner_a,
+            &PolicyConfig {
+                owner: owner_a.clone(),
+                max_exposure_per_asset_7d: 10_000_000_000,
+                max_trade_size_7d: 5_000_000_000,
+                daily_volume_cap_7d: 8_000_000_000,
+                max_slippage_bps: 100,
+                max_peg_drift_bps: 50,
+                max_oracle_age_sec: 300,
+                hitl_threshold_7d: 2_000_000_000,
+                approved_venues: vec![&env, String::from_str(&env, "uniswap-v3")],
+                approved_issuers: vec![&env, String::from_str(&env, "backed")],
+                approved_chains: vec![&env, String::from_str(&env, "base-sepolia")],
+                approved_recipients: vec![&env],
+                compliance_mode: ComplianceMode::Permissionless,
+                paused: false,
+                updated_at_sec: 0,
+            },
+        );
+
+        let intent_id = BytesN::from_array(&env, &[7u8; 32]);
+        let terms_hash = BytesN::from_array(&env, &[8u8; 32]);
+
+        // Owner A approves for intent X.
+        client.approve_hitl(&owner_a, &intent_id, &terms_hash);
+        assert!(client.is_hitl_approved(&owner_a, &intent_id, &terms_hash));
+
+        // Owner B's key for the same intent does not count (keyed by owner + intent_id).
+        assert!(!client.is_hitl_approved(&owner_b, &intent_id, &terms_hash));
+
+        // Consume with owner A's key works (coordinator auth is enforced by the contract).
+        client.consume_hitl(&owner_a, &intent_id, &terms_hash);
+        assert!(!client.is_hitl_approved(&owner_a, &intent_id, &terms_hash));
     }
 }

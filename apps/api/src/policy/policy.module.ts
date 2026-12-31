@@ -1,8 +1,20 @@
-import { Body, Controller, Get, Injectable, Module, Param, Post } from "@nestjs/common";
+import {
+  Body,
+  Controller,
+  Get,
+  Headers,
+  Injectable,
+  Module,
+  Param,
+  Post,
+  UnauthorizedException,
+} from "@nestjs/common";
 import { ApiProperty, ApiPropertyOptional, ApiTags } from "@nestjs/swagger";
 import { IsArray, IsBoolean, IsEnum, IsInt, IsOptional, IsString, Min } from "class-validator";
 import { PrismaService } from "../prisma/prisma.module";
-import { SorobanTxService } from "../stellar/soroban-tx.service";
+import { SorobanTxModule, SorobanTxService } from "../stellar/soroban-tx.service";
+import { AuthModule } from "../auth/auth.module";
+import { AuthService } from "../auth/auth.module";
 
 enum ComplianceModeDto {
   PERMISSIONLESS = "PERMISSIONLESS",
@@ -25,6 +37,11 @@ export class PolicyCheckDto {
   @ApiProperty({ example: "base-sepolia" })
   @IsString()
   destChain!: string;
+
+  @ApiPropertyOptional({ example: "0x000000000000000000000000000000000000dEaD" })
+  @IsOptional()
+  @IsString()
+  destRecipient?: string;
 
   @ApiProperty({ example: "uniswap-v3" })
   @IsString()
@@ -95,6 +112,11 @@ export class UpsertPolicyDto {
   @IsArray()
   approvedChains!: string[];
 
+  @ApiPropertyOptional({ type: [String], example: ["0x000000000000000000000000000000000000dEaD"] })
+  @IsOptional()
+  @IsArray()
+  approvedRecipients?: string[];
+
   @ApiPropertyOptional({ enum: ComplianceModeDto })
   @IsOptional()
   @IsEnum(ComplianceModeDto)
@@ -110,14 +132,27 @@ export class UpsertPolicyDto {
 export class PolicyService {
   constructor(
     private readonly prisma: PrismaService,
-    private readonly soroban?: SorobanTxService,
+    private readonly soroban: SorobanTxService,
+    private readonly auth: AuthService,
   ) {}
+
+  private async authenticatedCaller(accessToken?: string): Promise<string> {
+    if (!accessToken) {
+      throw new UnauthorizedException("Missing authorization token");
+    }
+    const caller = await this.auth.verifyToken(accessToken);
+    return caller.address;
+  }
 
   getPolicy(ownerAddress: string) {
     return this.prisma.policyMirror.findUnique({ where: { ownerAddress } });
   }
 
-  async upsertPolicy(dto: UpsertPolicyDto) {
+  async upsertPolicy(accessToken: string | undefined, dto: UpsertPolicyDto) {
+    const caller = await this.authenticatedCaller(accessToken);
+    if (dto.ownerAddress !== caller) {
+      throw new UnauthorizedException("Owners can only update their own policy passport");
+    }
     const user = await this.prisma.user.upsert({
       where: { address: dto.ownerAddress },
       update: {},
@@ -135,6 +170,7 @@ export class PolicyService {
         approvedVenues: dto.approvedVenues,
         approvedIssuers: dto.approvedIssuers,
         approvedChains: dto.approvedChains,
+        approvedRecipients: dto.approvedRecipients ?? [],
         complianceMode: dto.complianceMode ?? "PERMISSIONLESS",
         paused: dto.paused ?? false,
         updatedAtMs: BigInt(Date.now()),
@@ -151,6 +187,7 @@ export class PolicyService {
         approvedVenues: dto.approvedVenues,
         approvedIssuers: dto.approvedIssuers,
         approvedChains: dto.approvedChains,
+        approvedRecipients: dto.approvedRecipients ?? [],
         complianceMode: dto.complianceMode ?? "PERMISSIONLESS",
         paused: dto.paused ?? false,
         updatedAtMs: BigInt(Date.now()),
@@ -172,6 +209,7 @@ export class PolicyService {
       approvedVenues: string[];
       approvedIssuers: string[];
       approvedChains: string[];
+      approvedRecipients?: unknown;
       complianceMode: string;
     },
     dto: PolicyCheckDto,
@@ -199,6 +237,15 @@ export class PolicyService {
     if (policy.approvedIssuers.length > 0 && !policy.approvedIssuers.includes(dto.issuer)) {
       violations.push(`Issuer "${dto.issuer}" is not approved`);
     }
+    const approvedRecipients = (policy.approvedRecipients as string[] | undefined) ?? [];
+    if (dto.callerAddress !== dto.ownerAddress && dto.destRecipient) {
+      const lower = dto.destRecipient.toLowerCase();
+      const allowed = approvedRecipients.some((r) => r.toLowerCase() === lower);
+      if (!allowed) {
+        violations.push(`Destination "${dto.destRecipient}" is not approved for delegated caller`);
+      }
+    }
+
     if (policy.complianceMode === "PERMISSIONED" && !dto.complianceApproved) {
       violations.push("Permissioned RWA requires SEP-8 / AUTH_REQUIRED compliance approval");
     }
@@ -214,9 +261,10 @@ export class PolicyService {
     };
   }
 
-  async buildUnsignedPolicyTx(dto: UpsertPolicyDto) {
-    if (!this.soroban) {
-      return { unsignedXdr: "", simulated: false, error: "SorobanTxService unavailable" };
+  async buildUnsignedPolicyTx(accessToken: string | undefined, dto: UpsertPolicyDto) {
+    const caller = await this.authenticatedCaller(accessToken);
+    if (dto.ownerAddress !== caller) {
+      throw new UnauthorizedException("Owners can only build transactions for themselves");
     }
     return this.soroban.buildPolicyUpdateTx({
       ownerAddress: dto.ownerAddress,
@@ -265,17 +313,18 @@ export class PolicyController {
   }
 
   @Post("tx/update")
-  update(@Body() dto: UpsertPolicyDto) {
-    return this.policy.upsertPolicy(dto);
+  update(@Body() dto: UpsertPolicyDto, @Headers("authorization") accessToken?: string) {
+    return this.policy.upsertPolicy(accessToken, dto);
   }
 
   @Post("tx/build")
-  buildTx(@Body() dto: UpsertPolicyDto) {
-    return this.policy.buildUnsignedPolicyTx(dto);
+  buildTx(@Body() dto: UpsertPolicyDto, @Headers("authorization") accessToken?: string) {
+    return this.policy.buildUnsignedPolicyTx(accessToken, dto);
   }
 }
 
 @Module({
+  imports: [AuthModule, SorobanTxModule],
   controllers: [PolicyController],
   providers: [PolicyService],
   exports: [PolicyService],
