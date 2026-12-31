@@ -33,5 +33,6 @@ pub enum ArbiterError {
     BenchmarkNotBeaten = 1026,
     DuplicateIntent = 1027,
     TokenNotRegistered = 1028,
-    SolverFillerNotAllowed = 1029,
+    SolverNotRegistered = 1029,
+    FillerNotAllowed = 1030,
 }
