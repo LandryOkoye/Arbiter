@@ -1,7 +1,11 @@
 import { PrismaClient } from "@prisma/client";
 import type { SagaState } from "@arbiter/types";
 import { shouldTriggerTimeoutRefund } from "./executor/gear-b.js";
-import type { LiveBaseSepoliaExecutor, LiveSorobanExecutor } from "./executor/live-clients.js";
+import type {
+  LiveBaseSepoliaExecutor,
+  LiveSorobanExecutor,
+  OnChainIntent,
+} from "./executor/live-clients.js";
 
 /**
  * Idempotent outbox worker polling `RailJob` rows with retry backoff,
@@ -86,18 +90,35 @@ export class AgentRunner {
     }
 
     // Timeout guardian: read on-chain state and only record confirmed transitions.
-    // Expired rows are filtered and ordered in the query so stale rows cannot starve them.
+    // DB deadline columns are provisional API estimates used only to shortlist candidates;
+    // the on-chain deadlines overwrite them before any timeout/refund action is taken.
+    // The applicable deadline is chosen by state inside the query: pre-dispatch rows use
+    // fillDeadlineMs, while LEG_DISPATCHED rows use refundDeadlineMs. Rows still inside a
+    // refund grace period are excluded so they cannot fill the batch and starve pre-dispatch rows.
     const inflight = await this.prisma.intent.findMany({
       where: {
         state: { in: ["INTENT_CREATED", "AUCTION_OPEN", "LEG_DISPATCHED", "TIMED_OUT"] },
         stellarTxHash: { not: null },
-        deadlineMs: { lte: BigInt(nowMs) },
+        OR: [
+          {
+            state: { in: ["INTENT_CREATED", "AUCTION_OPEN", "TIMED_OUT"] },
+            fillDeadlineMs: { lte: BigInt(nowMs) },
+          },
+          {
+            state: "LEG_DISPATCHED",
+            refundDeadlineMs: { lte: BigInt(nowMs) },
+          },
+        ],
       },
-      orderBy: { deadlineMs: "asc" },
+      orderBy: { fillDeadlineMs: "asc" },
       take: 25,
     });
     for (const intent of inflight) {
-      if (!shouldTriggerTimeoutRefund(Number(intent.deadlineMs), nowMs)) continue;
+      const deadlineMs =
+        intent.state === "LEG_DISPATCHED"
+          ? Number(intent.refundDeadlineMs)
+          : Number(intent.fillDeadlineMs);
+      if (!shouldTriggerTimeoutRefund(deadlineMs, nowMs)) continue;
       try {
         await this.processTimeoutGuardian(intent, nowMs);
       } catch (err) {
@@ -112,26 +133,33 @@ export class AgentRunner {
   ) {
     if (!this.sorobanExecutor || !intent.stellarTxHash) return;
 
-    const onChainState = await this.sorobanExecutor.getIntent(intent.intentId);
-    if (!onChainState) return;
+    const onChain = await this.sorobanExecutor.getIntent(intent.intentId);
+    if (!onChain) return;
+    await this.persistOnChainDeadlines(intent.intentId, onChain, nowMs);
 
-    if (onChainState !== intent.state) {
-      await this.syncIntentState(intent.intentId, onChainState, nowMs);
+    if (onChain.state !== intent.state) {
+      await this.syncIntentState(intent.intentId, onChain.state, nowMs);
     }
 
-    if (onChainState === "SETTLED" || onChainState === "REFUNDED") return;
+    if (onChain.state === "SETTLED" || onChain.state === "REFUNDED") return;
 
-    if (onChainState === "TIMED_OUT") {
-      await this.refundAndRecord(intent.intentId, nowMs, onChainState);
+    const onChainDeadlineMs =
+      onChain.state === "LEG_DISPATCHED"
+        ? BigInt(onChain.refundDeadlineSec) * 1000n
+        : BigInt(onChain.fillDeadlineSec) * 1000n;
+    if (!shouldTriggerTimeoutRefund(Number(onChainDeadlineMs), nowMs)) return;
+
+    if (onChain.state === "TIMED_OUT") {
+      await this.refundAndRecord(intent.intentId, nowMs, onChain.state);
       return;
     }
 
-    if (onChainState === "INTENT_CREATED" || onChainState === "AUCTION_OPEN") {
-      await this.refundAndRecord(intent.intentId, nowMs, onChainState);
+    if (onChain.state === "INTENT_CREATED" || onChain.state === "AUCTION_OPEN") {
+      await this.refundAndRecord(intent.intentId, nowMs, onChain.state);
       return;
     }
 
-    if (onChainState === "LEG_DISPATCHED") {
+    if (onChain.state === "LEG_DISPATCHED") {
       const timeoutTxHash = await this.sorobanExecutor.timeoutIntent(intent.intentId);
       await this.prisma.intent.update({
         where: { intentId: intent.intentId },
@@ -151,6 +179,17 @@ export class AgentRunner {
 
       await this.refundAndRecord(intent.intentId, nowMs, "LEG_DISPATCHED");
     }
+  }
+
+  private async persistOnChainDeadlines(intentId: string, onChain: OnChainIntent, nowMs: number) {
+    await this.prisma.intent.update({
+      where: { intentId },
+      data: {
+        fillDeadlineMs: BigInt(onChain.fillDeadlineSec) * 1000n,
+        refundDeadlineMs: BigInt(onChain.refundDeadlineSec) * 1000n,
+        updatedAtMs: BigInt(nowMs),
+      },
+    });
   }
 
   private async syncIntentState(intentId: string, state: SagaState, nowMs: number) {
@@ -226,6 +265,7 @@ export class AgentRunner {
     } else if (step === "DISPATCH_DIRECT_ROUTE" && this.sorobanExecutor) {
       const row = await this.prisma.intent.findUnique({ where: { intentId } });
       if (!row || row.state !== "AUCTION_OPEN") return;
+      if (Number(row.fillDeadlineMs) < nowMs) return;
 
       const txHash = await this.sorobanExecutor.dispatchDirectRoute(intentId);
       await this.prisma.intent.update({

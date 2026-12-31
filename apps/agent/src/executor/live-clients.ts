@@ -54,6 +54,12 @@ export interface SorobanConfirmationOptions {
   sleep?: (ms: number) => Promise<void>;
 }
 
+export interface OnChainIntent {
+  state: SagaState;
+  fillDeadlineSec: number;
+  refundDeadlineSec: number;
+}
+
 const ON_CHAIN_SAGA_STATES: Record<number, SagaState> = {
   0: "INTENT_CREATED",
   1: "AUCTION_OPEN",
@@ -75,6 +81,21 @@ function decodeOnChainSagaState(value: unknown): SagaState {
     return value as SagaState;
   }
   throw new Error(`Unexpected on-chain intent state: ${String(value)}`);
+}
+
+function decodeOnChainDeadlineSec(value: unknown, field: string): number {
+  let seconds: number;
+  if (typeof value === "bigint" || typeof value === "number") {
+    seconds = Number(value);
+  } else if (typeof value === "string" && value.trim() !== "") {
+    seconds = Number(value);
+  } else {
+    throw new Error(`Unexpected on-chain intent ${field}: ${String(value)}`);
+  }
+  if (!Number.isSafeInteger(seconds) || seconds < 0) {
+    throw new Error(`Invalid on-chain intent ${field}: ${String(value)}`);
+  }
+  return seconds;
 }
 
 export async function waitForSorobanConfirmation(
@@ -156,7 +177,7 @@ export class LiveSorobanExecutor {
     ]);
   }
 
-  async getIntent(intentIdHex: string): Promise<SagaState | null> {
+  async getIntent(intentIdHex: string): Promise<OnChainIntent | null> {
     try {
       const account = await this.server.getAccount(this.signer.publicKey());
       const tx = new TransactionBuilder(account, {
@@ -178,7 +199,19 @@ export class LiveSorobanExecutor {
       if (!sim.result?.retval) return null;
       const native = scValToNative(sim.result.retval);
       if (native === null || native === undefined) return null;
-      return decodeOnChainSagaState((native as { state?: unknown }).state);
+      const raw = native as {
+        state?: unknown;
+        fill_deadline_sec?: unknown;
+        refund_deadline_sec?: unknown;
+      };
+      return {
+        state: decodeOnChainSagaState(raw.state),
+        fillDeadlineSec: decodeOnChainDeadlineSec(raw.fill_deadline_sec, "fill_deadline_sec"),
+        refundDeadlineSec: decodeOnChainDeadlineSec(
+          raw.refund_deadline_sec,
+          "refund_deadline_sec",
+        ),
+      };
     } catch (err) {
       throw new Error(`Soroban get_intent failed: ${(err as Error).message}`);
     }

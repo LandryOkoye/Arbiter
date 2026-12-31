@@ -11,11 +11,22 @@ import {
   Query,
 } from "@nestjs/common";
 import { ApiProperty, ApiPropertyOptional, ApiTags } from "@nestjs/swagger";
-import { IsInt, IsOptional, IsString, Min } from "class-validator";
+import {
+  IsInt,
+  IsOptional,
+  IsString,
+  Max,
+  Min,
+  Validate,
+  ValidationArguments,
+  ValidatorConstraint,
+  ValidatorConstraintInterface,
+} from "class-validator";
 import { createHash, randomBytes } from "node:crypto";
 import { evmAddressToBytes32 } from "@arbiter/types";
 import { PrismaService } from "../prisma/prisma.module";
 import { SagaStreamGateway } from "../realtime/realtime.module";
+import { MAX_TTL_SEC, resolveRefundGraceSec } from "@arbiter/config";
 
 const VALID_TRANSITIONS: Record<string, string[]> = {
   INTENT_CREATED: ["AUCTION_OPEN", "TIMED_OUT", "REFUNDED"],
@@ -49,7 +60,23 @@ class QuoteBenchmarkDto {
   maxSlippageBps!: number;
 }
 
-class CreateIntentDto {
+const DEFAULT_AUCTION_DURATION_SEC = 30;
+const DEFAULT_TTL_SEC = 300;
+
+@ValidatorConstraint({ name: "auctionDurationWithinTtl", async: false })
+class AuctionDurationWithinTtlConstraint implements ValidatorConstraintInterface {
+  validate(value: number | undefined, args: ValidationArguments): boolean {
+    if (value === undefined || value === null) return true;
+    const ttlSec = (args.object as { ttlSec?: number }).ttlSec ?? DEFAULT_TTL_SEC;
+    return value <= ttlSec;
+  }
+
+  defaultMessage(): string {
+    return "auctionDurationSec must be less than or equal to ttlSec";
+  }
+}
+
+export class CreateIntentDto {
   @ApiProperty()
   @IsString()
   ownerAddress!: string;
@@ -87,11 +114,16 @@ class CreateIntentDto {
   @ApiPropertyOptional({ example: 30 })
   @IsOptional()
   @IsInt()
+  @Min(0)
+  @Max(MAX_TTL_SEC)
+  @Validate(AuctionDurationWithinTtlConstraint)
   auctionDurationSec?: number;
 
   @ApiPropertyOptional({ example: 300 })
   @IsOptional()
   @IsInt()
+  @Min(1)
+  @Max(MAX_TTL_SEC)
   ttlSec?: number;
 }
 
@@ -172,6 +204,20 @@ export class IntentsService {
   }
 
   async createIntent(dto: CreateIntentDto) {
+    const ttlSec = dto.ttlSec ?? DEFAULT_TTL_SEC;
+    const auctionDurationSec = dto.auctionDurationSec ?? DEFAULT_AUCTION_DURATION_SEC;
+    if (!Number.isInteger(ttlSec) || ttlSec < 1 || ttlSec > MAX_TTL_SEC) {
+      throw new BadRequestException(`ttlSec must be an integer between 1 and ${MAX_TTL_SEC}`);
+    }
+    if (
+      !Number.isInteger(auctionDurationSec) ||
+      auctionDurationSec < 0 ||
+      auctionDurationSec > ttlSec
+    ) {
+      throw new BadRequestException(
+        "auctionDurationSec must be an integer between 0 and ttlSec",
+      );
+    }
     const quote = this.computeBenchmarkQuote({
       owner: dto.ownerAddress,
       assetId: dto.assetId,
@@ -187,8 +233,13 @@ export class IntentsService {
     }
     const now = Date.now();
     const intentId = "0x" + randomBytes(32).toString("hex");
-    const auctionDurationMs = (dto.auctionDurationSec ?? 30) * 1000;
-    const ttlMs = (dto.ttlSec ?? 300) * 1000;
+    // Provisional off-chain estimates only. Confirming create_intent must overwrite both
+    // deadlines from on-chain get_intent, which is the source of truth.
+    const auctionDurationMs = auctionDurationSec * 1000;
+    const ttlMs = ttlSec * 1000;
+    const refundGraceMs = resolveRefundGraceSec(process.env.REFUND_GRACE_SEC) * 1000;
+    const fillDeadlineMs = BigInt(now + ttlMs);
+    const refundDeadlineMs = fillDeadlineMs + BigInt(refundGraceMs);
 
     const intent = await this.prisma.$transaction(async (tx) => {
       const created = await tx.intent.create({
@@ -209,7 +260,8 @@ export class IntentsService {
           benchmarkRoute: quote,
           state: "INTENT_CREATED",
           auctionDeadlineMs: BigInt(now + auctionDurationMs),
-          deadlineMs: BigInt(now + ttlMs),
+          fillDeadlineMs,
+          refundDeadlineMs,
           createdAtMs: BigInt(now),
           updatedAtMs: BigInt(now),
         },

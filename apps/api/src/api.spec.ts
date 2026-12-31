@@ -1,9 +1,10 @@
 import { Keypair } from "@stellar/stellar-sdk";
+import { validate } from "class-validator";
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { verifyStellarMessageSignature } from "./auth/auth.module";
 import { PolicyService } from "./policy/policy.module";
-import { IntentsService } from "./intents/intents.module";
+import { CreateIntentDto, IntentsService } from "./intents/intents.module";
 import type { PrismaService } from "./prisma/prisma.module";
 import type { SagaStreamGateway } from "./realtime/realtime.module";
 
@@ -101,6 +102,192 @@ describe("IntentsService", () => {
     expect(svc.canTransition("LEG_DISPATCHED", "TIMED_OUT")).toBe(true);
     expect(svc.canTransition("TIMED_OUT", "REFUNDED")).toBe(true);
     expect(svc.canTransition("INTENT_CREATED", "SETTLED")).toBe(false);
+  });
+
+  it("stores fill and refund deadlines with default 6-hour grace", async () => {
+    const prisma = {
+      $transaction: vi.fn(async (fn: any) => {
+        const tx = {
+          intent: {
+            create: vi.fn(async (data: any) => ({
+              ...data.data,
+            })),
+          },
+          intentEvent: { create: vi.fn(async (d: any) => d) },
+          railJob: { create: vi.fn(async (d: any) => d) },
+        };
+        return fn(tx);
+      }),
+    } as unknown as PrismaService;
+    const stream = { emitSagaUpdate: vi.fn() } as unknown as SagaStreamGateway;
+    const service = new IntentsService(prisma, stream);
+
+    const intent = await service.createIntent({
+      ownerAddress: "GOWNER",
+      destChain: "base-sepolia",
+      destRecipient: "0x000000000000000000000000000000000000dEaD",
+      assetId: "bAAPL",
+      amountIn7d: "2000000000",
+      maxSlippageBps: 50,
+      ttlSec: 300,
+      auctionDurationSec: 30,
+    });
+
+    expect(intent.fillDeadlineMs - intent.refundDeadlineMs).toBe(-21_600_000n);
+    expect(intent.fillDeadlineMs).toBeGreaterThan(BigInt(Date.now() - 1_000));
+  });
+
+  it("uses overridden REFUND_GRACE_SEC when creating an intent", async () => {
+    vi.stubEnv("REFUND_GRACE_SEC", "900");
+    try {
+      const prisma = {
+        $transaction: vi.fn(async (fn: any) => {
+          const tx = {
+            intent: { create: vi.fn(async (data: any) => ({ ...data.data })) },
+            intentEvent: { create: vi.fn(async (d: any) => d) },
+            railJob: { create: vi.fn(async (d: any) => d) },
+          };
+          return fn(tx);
+        }),
+      } as unknown as PrismaService;
+      const stream = { emitSagaUpdate: vi.fn() } as unknown as SagaStreamGateway;
+      const service = new IntentsService(prisma, stream);
+
+      const intent = await service.createIntent({
+        ownerAddress: "GOWNER",
+        destChain: "base-sepolia",
+        destRecipient: "0x000000000000000000000000000000000000dEaD",
+        assetId: "bAAPL",
+        amountIn7d: "2000000000",
+        maxSlippageBps: 50,
+        ttlSec: 300,
+      });
+
+      expect(intent.refundDeadlineMs - intent.fillDeadlineMs).toBe(900_000n);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("treats blank REFUND_GRACE_SEC as unset when creating an intent", async () => {
+    vi.stubEnv("REFUND_GRACE_SEC", "");
+    try {
+      const prisma = {
+        $transaction: vi.fn(async (fn: any) => {
+          const tx = {
+            intent: { create: vi.fn(async (data: any) => ({ ...data.data })) },
+            intentEvent: { create: vi.fn(async (d: any) => d) },
+            railJob: { create: vi.fn(async (d: any) => d) },
+          };
+          return fn(tx);
+        }),
+      } as unknown as PrismaService;
+      const stream = { emitSagaUpdate: vi.fn() } as unknown as SagaStreamGateway;
+      const service = new IntentsService(prisma, stream);
+
+      const intent = await service.createIntent({
+        ownerAddress: "GOWNER",
+        destChain: "base-sepolia",
+        destRecipient: "0x000000000000000000000000000000000000dEaD",
+        assetId: "bAAPL",
+        amountIn7d: "2000000000",
+        maxSlippageBps: 50,
+      });
+
+      expect(intent.refundDeadlineMs - intent.fillDeadlineMs).toBe(21_600_000n);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("rejects ttlSec and auctionDurationSec outside contract bounds", async () => {
+    const prisma = { $transaction: vi.fn() } as unknown as PrismaService;
+    const stream = { emitSagaUpdate: vi.fn() } as unknown as SagaStreamGateway;
+    const service = new IntentsService(prisma, stream);
+    const base = {
+      ownerAddress: "GOWNER",
+      destChain: "base-sepolia",
+      destRecipient: "0x000000000000000000000000000000000000dEaD",
+      assetId: "bAAPL",
+      amountIn7d: "2000000000",
+      maxSlippageBps: 50,
+    };
+
+    await expect(service.createIntent({ ...base, ttlSec: 0 })).rejects.toThrow(/ttlSec/);
+    await expect(service.createIntent({ ...base, ttlSec: -1 })).rejects.toThrow(/ttlSec/);
+    await expect(service.createIntent({ ...base, ttlSec: 86_401 })).rejects.toThrow(/ttlSec/);
+    await expect(
+      service.createIntent({ ...base, ttlSec: 300, auctionDurationSec: -1 }),
+    ).rejects.toThrow(/auctionDurationSec/);
+    await expect(
+      service.createIntent({ ...base, ttlSec: 300, auctionDurationSec: 301 }),
+    ).rejects.toThrow(/auctionDurationSec/);
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("accepts ttlSec and auctionDurationSec at their boundaries", async () => {
+    const prisma = {
+      $transaction: vi.fn(async (fn: any) => {
+        const tx = {
+          intent: { create: vi.fn(async (data: any) => ({ ...data.data })) },
+          intentEvent: { create: vi.fn(async (d: any) => d) },
+          railJob: { create: vi.fn(async (d: any) => d) },
+        };
+        return fn(tx);
+      }),
+    } as unknown as PrismaService;
+    const stream = { emitSagaUpdate: vi.fn() } as unknown as SagaStreamGateway;
+    const service = new IntentsService(prisma, stream);
+    const base = {
+      ownerAddress: "GOWNER",
+      destChain: "base-sepolia",
+      destRecipient: "0x000000000000000000000000000000000000dEaD",
+      assetId: "bAAPL",
+      amountIn7d: "2000000000",
+      maxSlippageBps: 50,
+    };
+
+    const atMax = await service.createIntent({
+      ...base,
+      ttlSec: 86_400,
+      auctionDurationSec: 86_400,
+    });
+    expect(atMax.fillDeadlineMs - atMax.createdAtMs).toBe(86_400_000n);
+    expect(atMax.auctionDeadlineMs - atMax.createdAtMs).toBe(86_400_000n);
+
+    const zeroAuction = await service.createIntent({
+      ...base,
+      ttlSec: 300,
+      auctionDurationSec: 0,
+    });
+    expect(zeroAuction.auctionDeadlineMs).toBe(zeroAuction.createdAtMs);
+  });
+
+  it("validates ttlSec and auctionDurationSec bounds in CreateIntentDto", async () => {
+    const makeDto = (overrides: Partial<CreateIntentDto> = {}) =>
+      Object.assign(new CreateIntentDto(), {
+        ownerAddress: "GOWNER",
+        destChain: "base-sepolia",
+        destRecipient: "0x000000000000000000000000000000000000dEaD",
+        assetId: "bAAPL",
+        amountIn7d: "2000000000",
+        maxSlippageBps: 50,
+        ...overrides,
+      });
+
+    await expect(validate(makeDto())).resolves.toHaveLength(0);
+    await expect(
+      validate(makeDto({ ttlSec: 86_400, auctionDurationSec: 86_400 })),
+    ).resolves.toHaveLength(0);
+    await expect(validate(makeDto({ ttlSec: 300, auctionDurationSec: 0 }))).resolves.toHaveLength(0);
+    expect((await validate(makeDto({ ttlSec: 0 }))).length).toBeGreaterThan(0);
+    expect((await validate(makeDto({ ttlSec: 86_401 }))).length).toBeGreaterThan(0);
+    expect((await validate(makeDto({ ttlSec: 300, auctionDurationSec: -1 }))).length).toBeGreaterThan(
+      0,
+    );
+    expect((await validate(makeDto({ ttlSec: 300, auctionDurationSec: 301 }))).length).toBeGreaterThan(
+      0,
+    );
   });
 });
 
