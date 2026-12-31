@@ -2,8 +2,10 @@ import { Account, Keypair, rpc, xdr } from "@stellar/stellar-sdk";
 import type { PrismaClient } from "@prisma/client";
 import { describe, expect, it, vi } from "vitest";
 import {
+  bytes32ToCanonicalEvmAddress,
   LiveSorobanExecutor,
   waitForSorobanConfirmation,
+  type LiveBaseSepoliaExecutor,
   type OnChainIntent,
 } from "./executor/live-clients.js";
 import { shouldTriggerTimeoutRefund } from "./executor/gear-b.js";
@@ -11,19 +13,35 @@ import { AgentRunner } from "./runner.js";
 
 type IntentRow = {
   intentId: string;
+  assetId?: string;
+  destChain?: string;
+  amountIn7d?: string;
   state: string;
+  gear?: string | null;
+  winningSolver?: string | null;
   fillDeadlineMs: bigint;
   refundDeadlineMs: bigint;
+  auctionDeadlineMs?: bigint;
   stellarTxHash: string | null;
+  cctpBurnTxHash?: string | null;
+  cctpAttestation?: string | null;
+  destTxHash?: string | null;
+  axelarMessageId?: string | null;
+  fillProofHash?: string | null;
+  realizedOutRaw?: string | null;
+  realizedOut7d?: string | null;
+  dust7d?: string | null;
   updatedAtMs?: bigint;
 };
 
 type JobRow = {
   id: string;
+  idempotencyKey?: string;
   intentId: string;
   step: string;
   status: string;
   attempts: number;
+  payload?: Record<string, unknown>;
   runAfter: Date;
   createdAt: Date;
   lastError?: string | null;
@@ -53,6 +71,24 @@ function createFakePrisma(seed: { intents?: IntentRow[]; jobs?: JobRow[] } = {})
           job.attempts += attempts.increment;
         }
         return { ...job };
+      }),
+      upsert: vi.fn(async ({ where, create, update }: { where: { idempotencyKey: string }; create: any; update: any }) => {
+        const existing = [...jobs.values()].find((j) => j.idempotencyKey === where.idempotencyKey);
+        if (existing) {
+          Object.assign(existing, update);
+          return { ...existing };
+        }
+        const id = `job-${jobs.size + 1}`;
+        const row: JobRow = {
+          id,
+          status: "PENDING",
+          attempts: 0,
+          createdAt: new Date(),
+          runAfter: create.runAfter ?? new Date(),
+          ...create,
+        };
+        jobs.set(id, row);
+        return { ...row };
       }),
     },
     intent: {
@@ -135,14 +171,45 @@ function createFakePrisma(seed: { intents?: IntentRow[]; jobs?: JobRow[] } = {})
 function createFakeExecutor() {
   return {
     openAuction: vi.fn(async () => "open-tx"),
+    dispatchDirectRoute: vi.fn(async () => "dispatch-tx"),
+    depositForBurnCctp: vi.fn(async () => "cctp-burn-tx"),
+    settleIntent: vi.fn(async () => "settle-tx"),
+    getMessagingMode: vi.fn(async () => "AXELAR_GMP" as const),
+    isPayloadApproved: vi.fn(async () => true),
     getIntent: vi.fn(async () => null),
     timeoutIntent: vi.fn(async () => "timeout-tx"),
     refundIntent: vi.fn(async () => "refund-tx"),
   } as unknown as LiveSorobanExecutor & {
     openAuction: ReturnType<typeof vi.fn>;
+    dispatchDirectRoute: ReturnType<typeof vi.fn>;
+    depositForBurnCctp: ReturnType<typeof vi.fn>;
+    settleIntent: ReturnType<typeof vi.fn>;
+    getMessagingMode: ReturnType<typeof vi.fn>;
+    isPayloadApproved: ReturnType<typeof vi.fn>;
     getIntent: ReturnType<typeof vi.fn>;
     timeoutIntent: ReturnType<typeof vi.fn>;
     refundIntent: ReturnType<typeof vi.fn>;
+  };
+}
+
+function createFakeEvmExecutor() {
+  return {
+    address: "0x1111111111111111111111111111111111111111" as const,
+    usdcAddress: "0x036CbD53842c5426634e7929541eC2318f3dCF7e" as const,
+    venueAdapter: "0x041A09a5e8aCF1c618b2C7b76F560bE9D5c179A9" as const,
+    receiveCctpMessage: vi.fn(async () => "0xmint" as const),
+    executeSwapAndProve: vi.fn(async () => ({
+      txHash: "0xswap" as const,
+      messageId: ("0x" + "aa".repeat(32)) as `0x${string}`,
+      fillProofHash: ("0x" + "bb".repeat(32)) as `0x${string}`,
+      fillProofPayloadHex: ("0x" + "41524231" + "00".repeat(240)) as `0x${string}`,
+      realizedOutRaw: "995000000000000000",
+      realizedOut7d: "9950000",
+      dustRaw: "0",
+    })),
+  } as unknown as LiveBaseSepoliaExecutor & {
+    receiveCctpMessage: ReturnType<typeof vi.fn>;
+    executeSwapAndProve: ReturnType<typeof vi.fn>;
   };
 }
 
@@ -687,5 +754,291 @@ describe("Soroban getIntent", () => {
     const { executor } = executorWithSimulation(xdr.ScVal.scvVoid());
 
     await expect(executor.getIntent("0x" + "11".repeat(32))).resolves.toBeNull();
+  });
+});
+
+describe("AgentRunner Gear B cross-chain orchestration", () => {
+  const TOKEN_EVM = "0x2bcf675a744d568107b1f67ac63f1640770e72ae";
+  const TOKEN_B32 = `0x${"00".repeat(12)}${TOKEN_EVM.slice(2)}`;
+  const RECIP_EVM = "0x000000000000000000000000000000000000dead";
+  const RECIP_B32 = `0x${"00".repeat(12)}${RECIP_EVM.slice(2)}`;
+
+  it("orchestrates OPEN_AUCTION -> DISPATCH_DIRECT_ROUTE -> CCTP_BURN -> CCTP_ATTEST -> EVM_MINT_AND_SWAP -> SETTLE_INTENT using on-chain intent fields", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const intentId = "0x" + "55".repeat(32);
+    const intent: IntentRow = {
+      intentId,
+      assetId: "bAAPL",
+      destChain: "base-sepolia",
+      amountIn7d: "2000000000",
+      state: "INTENT_CREATED",
+      auctionDeadlineMs: BigInt((nowSec - 10) * 1000),
+      fillDeadlineMs: BigInt((nowSec + 300) * 1000),
+      refundDeadlineMs: BigInt((nowSec + 21_900) * 1000),
+      stellarTxHash: "create-tx",
+    };
+    const seedJob: JobRow = {
+      id: "job-open",
+      idempotencyKey: `${intentId}:open_auction`,
+      intentId,
+      step: "OPEN_AUCTION",
+      status: "PENDING",
+      attempts: 0,
+      runAfter: new Date(Date.now() - 1_000),
+      createdAt: new Date(Date.now() - 2_000),
+    };
+    const { prisma, intents, jobs, events } = createFakePrisma({
+      intents: [intent],
+      jobs: [seedJob],
+    });
+    const soroban = createFakeExecutor();
+    const evm = createFakeEvmExecutor();
+
+    let chainState: OnChainIntent["state"] = "INTENT_CREATED";
+    const fillDeadlineSec = nowSec + 600;
+    const auctionDeadlineSec = nowSec - 5;
+    soroban.getIntent.mockImplementation(async () => ({
+      state: chainState,
+      auctionDeadlineSec,
+      fillDeadlineSec,
+      refundDeadlineSec: fillDeadlineSec + 21_600,
+      destChain: "base-sepolia",
+      destToken: TOKEN_B32,
+      destRecipient: RECIP_B32,
+      amountIn7d: "2000000000",
+      minOutRaw: "992512500000000000",
+    }));
+    soroban.openAuction.mockImplementation(async () => {
+      chainState = "AUCTION_OPEN";
+      return "open-tx";
+    });
+    soroban.dispatchDirectRoute.mockImplementation(async () => {
+      chainState = "LEG_DISPATCHED";
+      return "dispatch-tx";
+    });
+    soroban.settleIntent.mockImplementation(async () => {
+      chainState = "SETTLED";
+      return "settle-tx";
+    });
+
+    const irisFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ messages: [{ status: "pending_confirmations" }] }), {
+          status: 200,
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            messages: [{ status: "complete", message: "0xmsg", attestation: "0xatt" }],
+          }),
+          { status: 200 },
+        ),
+      );
+    soroban.isPayloadApproved.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+
+    const runner = new AgentRunner(prisma, 3_000, soroban, evm, {
+      irisApiUrl: "https://iris-api-sandbox.circle.com",
+      irisPollMs: 0,
+      axelarPollMs: 0,
+      fetchImpl: irisFetch,
+    });
+
+    // Tick 1: OPEN_AUCTION -> enqueues DISPATCH_DIRECT_ROUTE
+    await runner.tick();
+    expect(soroban.openAuction).toHaveBeenCalledWith(intentId);
+    expect(intents.get(intentId)?.state).toBe("AUCTION_OPEN");
+
+    // Tick 2: DISPATCH_DIRECT_ROUTE -> enqueues CCTP_BURN
+    await runner.tick();
+    expect(soroban.dispatchDirectRoute).toHaveBeenCalledWith(intentId);
+    expect(intents.get(intentId)?.state).toBe("LEG_DISPATCHED");
+    expect(intents.get(intentId)?.gear).toBe("DIRECT_ROUTE");
+
+    // Tick 3: CCTP_BURN -> enqueues CCTP_ATTEST
+    await runner.tick();
+    expect(soroban.depositForBurnCctp).toHaveBeenCalledWith({
+      amount7d: 2_000_000_000n,
+      destinationDomain: 6,
+      mintRecipientEvm: evm.address,
+    });
+    expect(intents.get(intentId)?.cctpBurnTxHash).toBe("cctp-burn-tx");
+
+    // Tick 4: CCTP_ATTEST pending -> reschedules without incrementing attempts
+    await runner.tick();
+    const attestJob = [...jobs.values()].find((j) => j.step === "CCTP_ATTEST")!;
+    expect(attestJob.status).toBe("PENDING");
+    expect(attestJob.attempts).toBe(0);
+
+    // Tick 5: CCTP_ATTEST complete -> enqueues EVM_MINT_AND_SWAP
+    await runner.tick();
+    expect(intents.get(intentId)?.cctpAttestation).toBe("0xatt");
+
+    // Tick 6: EVM_MINT_AND_SWAP reads on-chain tokenOut/recipient/fillDeadlineSec
+    await runner.tick();
+    expect(evm.receiveCctpMessage).toHaveBeenCalledWith("0xmsg", "0xatt");
+    expect(evm.executeSwapAndProve).toHaveBeenCalledWith({
+      intentId,
+      tokenIn: evm.usdcAddress,
+      amountIn6d: 200_000_000n,
+      tokenOut: TOKEN_EVM,
+      minOutRaw: 992_512_500_000_000_000n,
+      recipient: RECIP_EVM,
+      venueAdapter: evm.venueAdapter,
+      deadlineSec: BigInt(fillDeadlineSec),
+    });
+    expect(intents.get(intentId)?.destTxHash).toBe("0xswap");
+    expect(intents.get(intentId)?.fillProofHash).toBe("0x" + "bb".repeat(32));
+
+    // Tick 7: SETTLE_INTENT waits for Axelar GMP approval without burning attempts
+    await runner.tick();
+    const settleJob = [...jobs.values()].find((j) => j.step === "SETTLE_INTENT")!;
+    expect(settleJob.status).toBe("PENDING");
+    expect(settleJob.attempts).toBe(0);
+    expect(soroban.settleIntent).not.toHaveBeenCalled();
+
+    // Tick 8: Axelar GMP approved -> settle_intent confirmed -> SETTLED
+    await runner.tick();
+    expect(soroban.settleIntent).toHaveBeenCalledWith("0x41524231" + "00".repeat(240));
+    expect(intents.get(intentId)?.state).toBe("SETTLED");
+    expect(events.map((e) => e.step)).toEqual([
+      "OPEN_AUCTION",
+      "DISPATCH_DIRECT_ROUTE",
+      "CCTP_BURN",
+      "CCTP_ATTEST",
+      "CCTP_MINT",
+      "EVM_SWAP_AND_PROVE",
+      "SETTLE_INTENT",
+    ]);
+  });
+
+  it("recovers idempotently without double-minting when swap fails after CCTP mint", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const intentId = "0x" + "66".repeat(32);
+    const intent: IntentRow = {
+      intentId,
+      assetId: "bAAPL",
+      destChain: "base-sepolia",
+      amountIn7d: "1000000000",
+      state: "LEG_DISPATCHED",
+      fillDeadlineMs: BigInt((nowSec + 600) * 1000),
+      refundDeadlineMs: BigInt((nowSec + 22_200) * 1000),
+      stellarTxHash: "create-tx",
+      cctpBurnTxHash: "cctp-burn-tx",
+    };
+    const mintJob: JobRow = {
+      id: "job-swap",
+      idempotencyKey: `${intentId}:evm_mint_and_swap`,
+      intentId,
+      step: "EVM_MINT_AND_SWAP",
+      status: "PENDING",
+      attempts: 0,
+      payload: { intentId, message: "0xmsg", attestation: "0xatt" },
+      runAfter: new Date(Date.now() - 1_000),
+      createdAt: new Date(Date.now() - 2_000),
+    };
+    const { prisma, jobs } = createFakePrisma({ intents: [intent], jobs: [mintJob] });
+    const soroban = createFakeExecutor();
+    const evm = createFakeEvmExecutor();
+
+    soroban.getIntent.mockResolvedValue({
+      state: "LEG_DISPATCHED",
+      fillDeadlineSec: nowSec + 600,
+      refundDeadlineSec: nowSec + 22_200,
+      destToken: TOKEN_B32,
+      destRecipient: RECIP_B32,
+      amountIn7d: "1000000000",
+      minOutRaw: "496250000000000000",
+    });
+    evm.executeSwapAndProve.mockRejectedValueOnce(new Error("RPC timeout"));
+
+    const runner = new AgentRunner(prisma, 3_000, soroban, evm);
+    await runner.tick();
+    expect(evm.receiveCctpMessage).toHaveBeenCalledTimes(1);
+    expect(jobs.get("job-swap")?.payload?.mintTxHash).toBe("0xmint");
+
+    // Simulate backoff elapsed and retry: mint must NOT be re-invoked.
+    jobs.get("job-swap")!.runAfter = new Date(Date.now() - 1_000);
+    await runner.tick();
+    expect(evm.receiveCctpMessage).toHaveBeenCalledTimes(1);
+    expect(evm.executeSwapAndProve).toHaveBeenCalledTimes(2);
+    expect(jobs.get("job-swap")?.status).toBe("COMPLETED");
+  });
+
+  it("reschedules DISPATCH_DIRECT_ROUTE before auctionDeadlineSec and skips Mock mode Axelar wait", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const intentId = "0x" + "77".repeat(32);
+    const dispatchJob: JobRow = {
+      id: "job-dispatch",
+      idempotencyKey: `${intentId}:dispatch_direct_route`,
+      intentId,
+      step: "DISPATCH_DIRECT_ROUTE",
+      status: "PENDING",
+      attempts: 0,
+      runAfter: new Date(Date.now() - 1_000),
+      createdAt: new Date(Date.now() - 2_000),
+    };
+    const settleJob: JobRow = {
+      id: "job-settle",
+      idempotencyKey: `${intentId}:settle_intent`,
+      intentId,
+      step: "SETTLE_INTENT",
+      status: "PENDING",
+      attempts: 0,
+      payload: {
+        fillProofPayloadHex: "0x41524231" + "00".repeat(240),
+        fillProofHash: "0x" + "cc".repeat(32),
+      },
+      runAfter: new Date(Date.now() - 1_000),
+      createdAt: new Date(Date.now() - 1_000),
+    };
+    const intent: IntentRow = {
+      intentId,
+      assetId: "bAAPL",
+      destChain: "base-sepolia",
+      amountIn7d: "1000000000",
+      state: "AUCTION_OPEN",
+      fillDeadlineMs: BigInt((nowSec + 600) * 1000),
+      refundDeadlineMs: BigInt((nowSec + 22_200) * 1000),
+      stellarTxHash: "create-tx",
+    };
+
+    const { prisma, jobs, intents } = createFakePrisma({
+      intents: [intent],
+      jobs: [dispatchJob, settleJob],
+    });
+    const soroban = createFakeExecutor();
+    soroban.getMessagingMode.mockResolvedValue("MOCK");
+    soroban.getIntent
+      .mockResolvedValueOnce({
+        state: "AUCTION_OPEN",
+        auctionDeadlineSec: nowSec + 120,
+        fillDeadlineSec: nowSec + 600,
+        refundDeadlineSec: nowSec + 22_200,
+      })
+      .mockResolvedValueOnce({
+        state: "LEG_DISPATCHED",
+        fillDeadlineSec: nowSec + 600,
+        refundDeadlineSec: nowSec + 22_200,
+      });
+
+    const runner = new AgentRunner(prisma, 3_000, soroban);
+    await runner.tick();
+
+    expect(soroban.dispatchDirectRoute).not.toHaveBeenCalled();
+    expect(jobs.get("job-dispatch")?.status).toBe("PENDING");
+    expect(jobs.get("job-dispatch")?.attempts).toBe(0);
+    expect(soroban.isPayloadApproved).not.toHaveBeenCalled();
+    expect(soroban.settleIntent).toHaveBeenCalledTimes(1);
+    expect(intents.get(intentId)?.state).toBe("SETTLED");
+  });
+
+  it("validates canonical bytes32 EVM addresses strictly", () => {
+    expect(bytes32ToCanonicalEvmAddress(TOKEN_B32)).toBe(TOKEN_EVM);
+    expect(bytes32ToCanonicalEvmAddress(TOKEN_EVM)).toBe(TOKEN_EVM);
+    expect(() => bytes32ToCanonicalEvmAddress(`0x${"01".repeat(32)}`)).toThrow(
+      /Invalid canonical EVM/,
+    );
   });
 });

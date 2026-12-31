@@ -6,8 +6,14 @@ export interface IrisAttestationResult {
   attestation: string | null;
 }
 
+export interface IrisV2MessageResult {
+  status: "pending" | "complete";
+  message: string | null;
+  attestation: string | null;
+}
+
 /**
- * Polls Circle Iris attestation API for a CCTP burn message hash (Stellar Domain 27).
+ * Polls Circle Iris attestation API (V1) for a CCTP burn message hash.
  */
 export async function pollCircleIrisAttestation(params: {
   irisApiUrl: string;
@@ -28,6 +34,44 @@ export async function pollCircleIrisAttestation(params: {
     return { status: "complete", attestation: data.attestation };
   }
   return { status: "pending", attestation: null };
+}
+
+/**
+ * Polls Circle Iris V2 messages endpoint by source domain & burn transaction hash
+ * (Stellar CCTP V2 domain 27 -> Base Sepolia domain 6).
+ */
+export async function pollCircleIrisV2Message(params: {
+  irisApiUrl: string;
+  sourceDomain: number;
+  txHash: string;
+  fetchImpl?: typeof fetch;
+}): Promise<IrisV2MessageResult> {
+  const doFetch = params.fetchImpl ?? fetch;
+  const url = `${params.irisApiUrl.replace(/\/$/, "")}/v2/messages/${params.sourceDomain}?transactionHash=${encodeURIComponent(params.txHash)}`;
+  const res = await doFetch(url);
+  if (res.status === 404) {
+    return { status: "pending", message: null, attestation: null };
+  }
+  if (!res.ok) {
+    throw new Error(`Circle Iris V2 API failed (${res.status}) for tx ${params.txHash}`);
+  }
+  const data = (await res.json()) as {
+    messages?: Array<{ status?: string; message?: string; attestation?: string }>;
+  };
+  const msg = data.messages?.[0];
+  if (
+    msg?.status === "complete" &&
+    msg.message &&
+    msg.attestation &&
+    msg.attestation !== "PENDING"
+  ) {
+    return {
+      status: "complete",
+      message: msg.message,
+      attestation: msg.attestation,
+    };
+  }
+  return { status: "pending", message: null, attestation: null };
 }
 
 export interface DirectRoutePlan {

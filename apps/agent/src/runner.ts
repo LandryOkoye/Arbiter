@@ -1,15 +1,43 @@
-import { PrismaClient } from "@prisma/client";
-import type { SagaState } from "@arbiter/types";
-import { shouldTriggerTimeoutRefund } from "./executor/gear-b.js";
-import type {
-  LiveBaseSepoliaExecutor,
-  LiveSorobanExecutor,
-  OnChainIntent,
+import { CHAIN_REGISTRY, CCTP_STELLAR } from "@arbiter/config";
+import { normalize7To6 } from "@arbiter/sdk";
+import type { DestChainKey, SagaState } from "@arbiter/types";
+import { PrismaClient, type Prisma } from "@prisma/client";
+import type { Hex } from "viem";
+import { pollCircleIrisV2Message, shouldTriggerTimeoutRefund } from "./executor/gear-b.js";
+import {
+  bytes32ToCanonicalEvmAddress,
+  type LiveBaseSepoliaExecutor,
+  type LiveSorobanExecutor,
+  type OnChainIntent,
 } from "./executor/live-clients.js";
+
+export interface AgentRunnerConfig {
+  irisApiUrl?: string;
+  irisPollMs?: number;
+  axelarPollMs?: number;
+  fetchImpl?: typeof fetch;
+}
+
+interface JobOutcome {
+  rescheduleMs?: number;
+  payload?: Record<string, unknown>;
+}
+
+const DEFAULT_IRIS_API_URL = "https://iris-api-sandbox.circle.com";
+const DEFAULT_IRIS_POLL_MS = 10_000;
+const DEFAULT_AXELAR_POLL_MS = 15_000;
+
+function asRecord(value: unknown): Record<string, unknown> {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return { ...(value as Record<string, unknown>) };
+  }
+  return {};
+}
 
 /**
  * Idempotent outbox worker polling `RailJob` rows with retry backoff,
- * optional live Soroban & Base Sepolia executors, and timeout/refund guardian.
+ * full Gear B cross-chain orchestration (dispatch -> CCTP burn -> Iris V2 ->
+ * Base Sepolia mint + swap + Axelar proof -> Soroban settle), and timeout guardian.
  */
 export class AgentRunner {
   private timer?: NodeJS.Timeout;
@@ -21,6 +49,7 @@ export class AgentRunner {
     private readonly pollMs = 3_000,
     private readonly sorobanExecutor?: LiveSorobanExecutor,
     private readonly evmExecutor?: LiveBaseSepoliaExecutor,
+    private readonly cfg: AgentRunnerConfig = {},
   ) {}
 
   start() {
@@ -55,6 +84,26 @@ export class AgentRunner {
     }
   }
 
+  private async enqueueJob(
+    intentId: string,
+    step: string,
+    payload: Record<string, unknown>,
+    runAfter = new Date(),
+  ) {
+    const idempotencyKey = `${intentId}:${step.toLowerCase()}`;
+    await this.prisma.railJob.upsert({
+      where: { idempotencyKey },
+      update: {},
+      create: {
+        idempotencyKey,
+        intentId,
+        step,
+        payload: payload as Prisma.InputJsonValue,
+        runAfter,
+      },
+    });
+  }
+
   private async runTick() {
     const nowMs = Date.now();
     const now = new Date(nowMs);
@@ -67,21 +116,39 @@ export class AgentRunner {
     for (const job of jobs) {
       await this.prisma.railJob.update({
         where: { id: job.id },
-        data: { status: "RUNNING", lockedAt: now, attempts: { increment: 1 } },
+        data: { status: "RUNNING", lockedAt: now },
       });
 
       try {
-        await this.processJob(job.intentId, job.step);
-        await this.prisma.railJob.update({
-          where: { id: job.id },
-          data: { status: "COMPLETED", lastError: null },
-        });
+        const outcome = await this.processJob(job.id, job.intentId, job.step, job.payload);
+        if (outcome?.rescheduleMs !== undefined) {
+          await this.prisma.railJob.update({
+            where: { id: job.id },
+            data: {
+              status: "PENDING",
+              lastError: null,
+              runAfter: new Date(Date.now() + outcome.rescheduleMs),
+              ...(outcome.payload ? { payload: outcome.payload as Prisma.InputJsonValue } : {}),
+            },
+          });
+        } else {
+          await this.prisma.railJob.update({
+            where: { id: job.id },
+            data: {
+              status: "COMPLETED",
+              lastError: null,
+              ...(outcome?.payload ? { payload: outcome.payload as Prisma.InputJsonValue } : {}),
+            },
+          });
+        }
       } catch (err) {
+        const nextAttempts = job.attempts + 1;
         const backoffMs = Math.min(60_000, 2_000 * 2 ** job.attempts);
         await this.prisma.railJob.update({
           where: { id: job.id },
           data: {
-            status: job.attempts >= 5 ? "FAILED" : "PENDING",
+            attempts: { increment: 1 },
+            status: nextAttempts >= 5 ? "FAILED" : "PENDING",
             lastError: (err as Error).message,
             runAfter: new Date(Date.now() + backoffMs),
           },
@@ -92,9 +159,6 @@ export class AgentRunner {
     // Timeout guardian: read on-chain state and only record confirmed transitions.
     // DB deadline columns are provisional API estimates used only to shortlist candidates;
     // the on-chain deadlines overwrite them before any timeout/refund action is taken.
-    // The applicable deadline is chosen by state inside the query: pre-dispatch rows use
-    // fillDeadlineMs, while LEG_DISPATCHED rows use refundDeadlineMs. Rows still inside a
-    // refund grace period are excluded so they cannot fill the batch and starve pre-dispatch rows.
     const inflight = await this.prisma.intent.findMany({
       where: {
         state: { in: ["INTENT_CREATED", "AUCTION_OPEN", "LEG_DISPATCHED", "TIMED_OUT"] },
@@ -233,19 +297,37 @@ export class AgentRunner {
     });
   }
 
-  private async processJob(intentId: string, step: string) {
-    const nowMs = BigInt(Date.now());
+  private async processJob(
+    jobId: string,
+    intentId: string,
+    step: string,
+    rawPayload: unknown,
+  ): Promise<JobOutcome | void> {
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    const nowBig = BigInt(nowMs);
+    const payload = asRecord(rawPayload);
+
     if (step === "OPEN_AUCTION") {
       const row = await this.prisma.intent.findUnique({ where: { intentId } });
       if (!row || row.state !== "INTENT_CREATED") return;
 
       let txHash: string | null = null;
+      let runAfterMs = Number(row.auctionDeadlineMs);
       if (this.sorobanExecutor && row.stellarTxHash) {
         txHash = await this.sorobanExecutor.openAuction(intentId);
+        const onChain = await this.sorobanExecutor.getIntent(intentId);
+        if (onChain) {
+          await this.persistOnChainDeadlines(intentId, onChain, nowMs);
+          if (onChain.auctionDeadlineSec !== undefined) {
+            runAfterMs = onChain.auctionDeadlineSec * 1000;
+          }
+        }
       }
+
       const updated = await this.prisma.intent.updateMany({
         where: { intentId, state: "INTENT_CREATED" },
-        data: { state: "AUCTION_OPEN", updatedAtMs: nowMs },
+        data: { state: "AUCTION_OPEN", updatedAtMs: nowBig },
       });
       if (updated.count === 0) return;
 
@@ -259,18 +341,64 @@ export class AgentRunner {
             ? `Opened Gear A solver auction on Soroban (tx=${txHash})`
             : "Opened Gear A solver auction window",
           source: "agent",
-          observedMs: nowMs,
+          observedMs: nowBig,
         },
       });
-    } else if (step === "DISPATCH_DIRECT_ROUTE" && this.sorobanExecutor) {
+
+      if (this.sorobanExecutor && row.stellarTxHash) {
+        await this.enqueueJob(
+          intentId,
+          "DISPATCH_DIRECT_ROUTE",
+          { intentId },
+          new Date(Math.max(nowMs, runAfterMs)),
+        );
+      }
+      return;
+    }
+
+    if (step === "DISPATCH_DIRECT_ROUTE") {
+      if (!this.sorobanExecutor) return;
       const row = await this.prisma.intent.findUnique({ where: { intentId } });
-      if (!row || row.state !== "AUCTION_OPEN") return;
-      if (Number(row.fillDeadlineMs) < nowMs) return;
+      if (!row || !row.stellarTxHash) return;
+
+      const onChain = await this.sorobanExecutor.getIntent(intentId);
+      if (!onChain) return;
+      await this.persistOnChainDeadlines(intentId, onChain, nowMs);
+
+      if (onChain.state === "LEG_DISPATCHED") {
+        await this.prisma.intent.update({
+          where: { intentId },
+          data: { state: "LEG_DISPATCHED", gear: "DIRECT_ROUTE", updatedAtMs: nowBig },
+        });
+        if (this.evmExecutor) {
+          await this.enqueueJob(intentId, "CCTP_BURN", { intentId });
+        }
+        return;
+      }
+
+      if (onChain.state !== "AUCTION_OPEN") {
+        if (onChain.state !== row.state) {
+          await this.syncIntentState(intentId, onChain.state, nowMs);
+        }
+        return;
+      }
+
+      if (onChain.auctionDeadlineSec !== undefined && nowSec < onChain.auctionDeadlineSec) {
+        return { rescheduleMs: Math.max(1_000, (onChain.auctionDeadlineSec - nowSec) * 1000) };
+      }
+      if (nowSec > onChain.fillDeadlineSec) {
+        return;
+      }
 
       const txHash = await this.sorobanExecutor.dispatchDirectRoute(intentId);
       await this.prisma.intent.update({
         where: { intentId },
-        data: { state: "LEG_DISPATCHED", gear: "DIRECT_ROUTE", updatedAtMs: nowMs },
+        data: {
+          state: "LEG_DISPATCHED",
+          gear: "DIRECT_ROUTE",
+          winningSolver: "arbiter-direct-cctp",
+          updatedAtMs: nowBig,
+        },
       });
       await this.prisma.intentEvent.create({
         data: {
@@ -280,7 +408,255 @@ export class AgentRunner {
           txHash,
           message: `Dispatched Gear B direct route on Soroban (tx=${txHash})`,
           source: "agent",
-          observedMs: nowMs,
+          observedMs: nowBig,
+        },
+      });
+
+      if (this.evmExecutor) {
+        await this.enqueueJob(intentId, "CCTP_BURN", { intentId });
+      }
+      return;
+    }
+
+    if (step === "CCTP_BURN") {
+      if (!this.sorobanExecutor || !this.evmExecutor) return;
+      const row = await this.prisma.intent.findUnique({ where: { intentId } });
+      if (!row || !row.stellarTxHash) return;
+
+      if (row.cctpBurnTxHash) {
+        await this.enqueueJob(intentId, "CCTP_ATTEST", {
+          intentId,
+          burnTxHash: row.cctpBurnTxHash,
+        });
+        return;
+      }
+
+      const onChain = await this.sorobanExecutor.getIntent(intentId);
+      if (!onChain || onChain.state !== "LEG_DISPATCHED") return;
+      if (nowSec > onChain.fillDeadlineSec) return;
+
+      const destChainKey = (onChain.destChain ?? row.destChain) as DestChainKey;
+      const chainCfg = CHAIN_REGISTRY[destChainKey];
+      if (!chainCfg || chainCfg.cctpDomain === null) {
+        throw new Error(`Destination chain "${destChainKey}" does not support Circle CCTP`);
+      }
+
+      const amount7d = BigInt(onChain.amountIn7d ?? row.amountIn7d);
+      const burnTxHash = await this.sorobanExecutor.depositForBurnCctp({
+        amount7d,
+        destinationDomain: chainCfg.cctpDomain,
+        mintRecipientEvm: this.evmExecutor.address,
+      });
+
+      await this.prisma.intent.update({
+        where: { intentId },
+        data: { cctpBurnTxHash: burnTxHash, updatedAtMs: nowBig },
+      });
+      await this.prisma.intentEvent.create({
+        data: {
+          intentId,
+          state: "LEG_DISPATCHED",
+          step: "CCTP_BURN",
+          txHash: burnTxHash,
+          message: `Burned USDC via Circle CCTP domain ${CCTP_STELLAR.domain} (tx=${burnTxHash})`,
+          source: "agent",
+          observedMs: nowBig,
+        },
+      });
+      await this.enqueueJob(intentId, "CCTP_ATTEST", { intentId, burnTxHash });
+      return;
+    }
+
+    if (step === "CCTP_ATTEST") {
+      if (!this.evmExecutor) return;
+      const row = await this.prisma.intent.findUnique({ where: { intentId } });
+      if (!row || row.state !== "LEG_DISPATCHED") return;
+
+      const burnTxHash = (payload.burnTxHash as string | undefined) ?? row.cctpBurnTxHash;
+      if (!burnTxHash) {
+        throw new Error(`Missing cctpBurnTxHash for intent ${intentId}`);
+      }
+
+      const att = await pollCircleIrisV2Message({
+        irisApiUrl: this.cfg.irisApiUrl ?? DEFAULT_IRIS_API_URL,
+        sourceDomain: CCTP_STELLAR.domain,
+        txHash: burnTxHash,
+        fetchImpl: this.cfg.fetchImpl,
+      });
+      if (att.status !== "complete" || !att.message || !att.attestation) {
+        return { rescheduleMs: this.cfg.irisPollMs ?? DEFAULT_IRIS_POLL_MS };
+      }
+
+      await this.prisma.intent.update({
+        where: { intentId },
+        data: { cctpAttestation: att.attestation, updatedAtMs: nowBig },
+      });
+      await this.prisma.intentEvent.create({
+        data: {
+          intentId,
+          state: "LEG_DISPATCHED",
+          step: "CCTP_ATTEST",
+          txHash: burnTxHash,
+          message: "Circle Iris V2 CCTP attestation received",
+          source: "agent",
+          observedMs: nowBig,
+        },
+      });
+      await this.enqueueJob(intentId, "EVM_MINT_AND_SWAP", {
+        intentId,
+        message: att.message,
+        attestation: att.attestation,
+      });
+      return;
+    }
+
+    if (step === "EVM_MINT_AND_SWAP") {
+      if (!this.sorobanExecutor || !this.evmExecutor) return;
+      const row = await this.prisma.intent.findUnique({ where: { intentId } });
+      if (!row || row.state !== "LEG_DISPATCHED") return;
+
+      const onChain = await this.sorobanExecutor.getIntent(intentId);
+      if (!onChain) return;
+      await this.persistOnChainDeadlines(intentId, onChain, nowMs);
+      if (onChain.state !== "LEG_DISPATCHED") {
+        await this.syncIntentState(intentId, onChain.state, nowMs);
+        return;
+      }
+
+      if (!onChain.destToken || !onChain.destRecipient || !onChain.amountIn7d || !onChain.minOutRaw) {
+        throw new Error(`On-chain intent ${intentId} missing required execution fields`);
+      }
+
+      const tokenOut = bytes32ToCanonicalEvmAddress(onChain.destToken, "dest_token");
+      const recipient = bytes32ToCanonicalEvmAddress(onChain.destRecipient, "dest_recipient");
+      const amountIn6d = normalize7To6(BigInt(onChain.amountIn7d)).amount;
+      const minOutRaw = BigInt(onChain.minOutRaw);
+
+      let workingPayload = payload;
+      let mintTxHash = workingPayload.mintTxHash as Hex | undefined;
+      if (!mintTxHash) {
+        const message = workingPayload.message as Hex | undefined;
+        const attestation = workingPayload.attestation as Hex | undefined;
+        if (!message || !attestation) {
+          throw new Error(`Missing CCTP message/attestation payload for intent ${intentId}`);
+        }
+        mintTxHash = await this.evmExecutor.receiveCctpMessage(message, attestation);
+        workingPayload = { ...workingPayload, mintTxHash };
+        await this.prisma.railJob.update({
+          where: { id: jobId },
+          data: { payload: workingPayload as Prisma.InputJsonValue },
+        });
+        await this.prisma.intentEvent.create({
+          data: {
+            intentId,
+            state: "LEG_DISPATCHED",
+            step: "CCTP_MINT",
+            txHash: mintTxHash,
+            message: `Minted USDC on Base Sepolia (tx=${mintTxHash})`,
+            source: "agent",
+            observedMs: nowBig,
+          },
+        });
+      }
+
+      if (nowSec > onChain.fillDeadlineSec) {
+        return { payload: workingPayload };
+      }
+
+      const tokenIn = this.evmExecutor.usdcAddress;
+      const venueAdapter = this.evmExecutor.venueAdapter;
+      if (!tokenIn || !venueAdapter) {
+        throw new Error("EVM USDC address or swap venue adapter is not configured");
+      }
+
+      const swap = await this.evmExecutor.executeSwapAndProve({
+        intentId: intentId as Hex,
+        tokenIn,
+        amountIn6d,
+        tokenOut,
+        minOutRaw,
+        recipient,
+        venueAdapter,
+        deadlineSec: BigInt(onChain.fillDeadlineSec),
+      });
+
+      await this.prisma.intent.update({
+        where: { intentId },
+        data: {
+          destTxHash: swap.txHash,
+          axelarMessageId: swap.messageId ?? swap.txHash,
+          fillProofHash: swap.fillProofHash,
+          realizedOutRaw: swap.realizedOutRaw,
+          realizedOut7d: swap.realizedOut7d,
+          dust7d: swap.dustRaw,
+          updatedAtMs: nowBig,
+        },
+      });
+      await this.prisma.intentEvent.create({
+        data: {
+          intentId,
+          state: "LEG_DISPATCHED",
+          step: "EVM_SWAP_AND_PROVE",
+          txHash: swap.txHash,
+          message: `Swapped USDC -> ${row.assetId} and emitted FillProof (tx=${swap.txHash})`,
+          source: "agent",
+          observedMs: nowBig,
+        },
+      });
+
+      if (swap.fillProofPayloadHex) {
+        await this.enqueueJob(intentId, "SETTLE_INTENT", {
+          intentId,
+          fillProofPayloadHex: swap.fillProofPayloadHex,
+          fillProofHash: swap.fillProofHash,
+        });
+      }
+      return { payload: workingPayload };
+    }
+
+    if (step === "SETTLE_INTENT") {
+      if (!this.sorobanExecutor) return;
+      const onChain = await this.sorobanExecutor.getIntent(intentId);
+      if (!onChain) return;
+      await this.persistOnChainDeadlines(intentId, onChain, nowMs);
+
+      if (onChain.state === "SETTLED") {
+        await this.syncIntentState(intentId, "SETTLED", nowMs);
+        return;
+      }
+      if (onChain.state !== "LEG_DISPATCHED") {
+        await this.syncIntentState(intentId, onChain.state, nowMs);
+        return;
+      }
+
+      const fillProofPayloadHex = payload.fillProofPayloadHex as string | undefined;
+      const fillProofHash = payload.fillProofHash as string | undefined;
+      if (!fillProofPayloadHex) {
+        throw new Error(`Missing fillProofPayloadHex for intent ${intentId}`);
+      }
+
+      const mode = await this.sorobanExecutor.getMessagingMode();
+      if (mode === "AXELAR_GMP" && fillProofHash) {
+        const approved = await this.sorobanExecutor.isPayloadApproved(fillProofHash);
+        if (!approved) {
+          return { rescheduleMs: this.cfg.axelarPollMs ?? DEFAULT_AXELAR_POLL_MS };
+        }
+      }
+
+      const settleTxHash = await this.sorobanExecutor.settleIntent(fillProofPayloadHex);
+      await this.prisma.intent.update({
+        where: { intentId },
+        data: { state: "SETTLED", updatedAtMs: nowBig },
+      });
+      await this.prisma.intentEvent.create({
+        data: {
+          intentId,
+          state: "SETTLED",
+          step: "SETTLE_INTENT",
+          txHash: settleTxHash,
+          message: `Settled intent on Soroban with canonical FillProof (tx=${settleTxHash})`,
+          source: "agent",
+          observedMs: nowBig,
         },
       });
     }

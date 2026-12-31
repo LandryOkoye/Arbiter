@@ -1,4 +1,8 @@
-import { ArbiterDestRouterAbi } from "@arbiter/contracts-bindings";
+import {
+  ArbiterDestRouterAbi,
+  AxelarGmpBridgeAdapterAbi,
+  MockERC20Abi,
+} from "@arbiter/contracts-bindings";
 import type { SagaState } from "@arbiter/types";
 import {
   Address,
@@ -13,6 +17,7 @@ import {
 import {
   createPublicClient,
   createWalletClient,
+  decodeEventLog,
   http,
   padHex,
   parseAbi,
@@ -25,8 +30,12 @@ const MESSAGE_TRANSMITTER_V2_ABI = parseAbi([
   "function receiveMessage(bytes message, bytes attestation) external returns (bool success)",
 ]);
 
+const AXELAR_GATEWAY_CONTRACT_CALL_ABI = parseAbi([
+  "event ContractCall(address indexed sender, string destinationChain, string destinationContractAddress, bytes32 indexed payloadHash, bytes payload)",
+]);
+
 function hexToBytes32(hex: string): Buffer {
-  const clean = hex.replace(/^0x/, "");
+  const clean = hex.replace(/^0x/i, "");
   if (!/^[0-9a-fA-F]{64}$/.test(clean)) {
     throw new Error(`Expected 32-byte hex string, got "${hex}"`);
   }
@@ -37,6 +46,27 @@ function evmAddressToBytes32(addr: string): Buffer {
   return Buffer.from(padHex(addr as Hex, { size: 32 }).slice(2), "hex");
 }
 
+export function bytes32ToCanonicalEvmAddress(hex: string, field = "address"): Hex {
+  const clean = hex.trim().replace(/^0x/i, "");
+  if (/^[0-9a-fA-F]{40}$/.test(clean)) {
+    return `0x${clean}` as Hex;
+  }
+  if (/^0{24}[0-9a-fA-F]{40}$/.test(clean)) {
+    return `0x${clean.slice(24)}` as Hex;
+  }
+  throw new Error(`Invalid canonical EVM ${field}: "${hex}"`);
+}
+
+function rawBytesToHex(value: unknown): string | undefined {
+  if (value instanceof Uint8Array) {
+    return `0x${Buffer.from(value).toString("hex")}`;
+  }
+  if (typeof value === "string" && value.length > 0) {
+    return value.startsWith("0x") ? value : `0x${value}`;
+  }
+  return undefined;
+}
+
 export interface SorobanExecutorConfig {
   rpcUrl: string;
   networkPassphrase: string;
@@ -44,6 +74,7 @@ export interface SorobanExecutorConfig {
   escrowContractId: string;
   cctpTokenMessengerId: string;
   usdcSacId: string;
+  messagingContractId?: string;
   confirmationAttempts?: number;
   confirmationPollMs?: number;
 }
@@ -58,6 +89,12 @@ export interface OnChainIntent {
   state: SagaState;
   fillDeadlineSec: number;
   refundDeadlineSec: number;
+  auctionDeadlineSec?: number;
+  destChain?: string;
+  destToken?: string;
+  destRecipient?: string;
+  amountIn7d?: string;
+  minOutRaw?: string;
 }
 
 const ON_CHAIN_SAGA_STATES: Record<number, SagaState> = {
@@ -122,7 +159,7 @@ export async function waitForSorobanConfirmation(
 
 /**
  * Live Protocol 30 Soroban signer/executor for Gear A/B saga transitions,
- * Circle CCTP domain-27 burns, and permissionless timeout/refund invocations.
+ * Circle CCTP domain-27 burns, messaging approval checks, and timeout/refund calls.
  */
 export class LiveSorobanExecutor {
   private readonly server: rpc.Server;
@@ -135,6 +172,22 @@ export class LiveSorobanExecutor {
 
   get publicKey(): string {
     return this.signer.publicKey();
+  }
+
+  private async simulate(contractId: string, method: string, args: xdr.ScVal[]): Promise<xdr.ScVal | null> {
+    const account = await this.server.getAccount(this.signer.publicKey());
+    const tx = new TransactionBuilder(account, {
+      fee: "100",
+      networkPassphrase: this.cfg.networkPassphrase,
+    })
+      .addOperation(new Contract(contractId).call(method, ...args))
+      .setTimeout(30)
+      .build();
+    const sim = await this.server.simulateTransaction(tx);
+    if (!rpc.Api.isSimulationSuccess(sim)) {
+      throw new Error("simulation failed");
+    }
+    return sim.result?.retval ?? null;
   }
 
   private async invoke(contractId: string, method: string, args: xdr.ScVal[]): Promise<string> {
@@ -179,32 +232,14 @@ export class LiveSorobanExecutor {
 
   async getIntent(intentIdHex: string): Promise<OnChainIntent | null> {
     try {
-      const account = await this.server.getAccount(this.signer.publicKey());
-      const tx = new TransactionBuilder(account, {
-        fee: "100",
-        networkPassphrase: this.cfg.networkPassphrase,
-      })
-        .addOperation(
-          new Contract(this.cfg.escrowContractId).call(
-            "get_intent",
-            xdr.ScVal.scvBytes(hexToBytes32(intentIdHex)),
-          ),
-        )
-        .setTimeout(30)
-        .build();
-      const sim = await this.server.simulateTransaction(tx);
-      if (!rpc.Api.isSimulationSuccess(sim)) {
-        throw new Error("simulation failed");
-      }
-      if (!sim.result?.retval) return null;
-      const native = scValToNative(sim.result.retval);
+      const retval = await this.simulate(this.cfg.escrowContractId, "get_intent", [
+        xdr.ScVal.scvBytes(hexToBytes32(intentIdHex)),
+      ]);
+      if (!retval) return null;
+      const native = scValToNative(retval);
       if (native === null || native === undefined) return null;
-      const raw = native as {
-        state?: unknown;
-        fill_deadline_sec?: unknown;
-        refund_deadline_sec?: unknown;
-      };
-      return {
+      const raw = native as Record<string, unknown>;
+      const result: OnChainIntent = {
         state: decodeOnChainSagaState(raw.state),
         fillDeadlineSec: decodeOnChainDeadlineSec(raw.fill_deadline_sec, "fill_deadline_sec"),
         refundDeadlineSec: decodeOnChainDeadlineSec(
@@ -212,9 +247,45 @@ export class LiveSorobanExecutor {
           "refund_deadline_sec",
         ),
       };
+      if (raw.auction_deadline_sec !== undefined) {
+        result.auctionDeadlineSec = decodeOnChainDeadlineSec(
+          raw.auction_deadline_sec,
+          "auction_deadline_sec",
+        );
+      }
+      if (typeof raw.dest_chain === "string") result.destChain = raw.dest_chain;
+      const destToken = rawBytesToHex(raw.dest_token);
+      if (destToken) result.destToken = destToken;
+      const destRecipient = rawBytesToHex(raw.dest_recipient);
+      if (destRecipient) result.destRecipient = destRecipient;
+      if (raw.amount_in_7d !== undefined) result.amountIn7d = String(raw.amount_in_7d);
+      if (raw.min_out_raw !== undefined) result.minOutRaw = String(raw.min_out_raw);
+      return result;
     } catch (err) {
       throw new Error(`Soroban get_intent failed: ${(err as Error).message}`);
     }
+  }
+
+  async getMessagingMode(): Promise<"AXELAR_GMP" | "MOCK"> {
+    if (!this.cfg.messagingContractId) {
+      return "AXELAR_GMP";
+    }
+    const retval = await this.simulate(this.cfg.messagingContractId, "get_mode", []);
+    if (!retval) return "AXELAR_GMP";
+    const mode = scValToNative(retval);
+    if (mode === 1 || mode === 1n || mode === "Mock") return "MOCK";
+    return "AXELAR_GMP";
+  }
+
+  async isPayloadApproved(payloadHashHex: string): Promise<boolean> {
+    if (!this.cfg.messagingContractId) {
+      return true;
+    }
+    const retval = await this.simulate(this.cfg.messagingContractId, "is_payload_approved", [
+      xdr.ScVal.scvBytes(hexToBytes32(payloadHashHex)),
+    ]);
+    if (!retval) return false;
+    return Boolean(scValToNative(retval));
   }
 
   timeoutIntent(intentIdHex: string) {
@@ -230,7 +301,7 @@ export class LiveSorobanExecutor {
   }
 
   settleIntent(payloadHex: string) {
-    const clean = payloadHex.replace(/^0x/, "");
+    const clean = payloadHex.replace(/^0x/i, "");
     if (clean.length !== 488 || !/^[0-9a-fA-F]+$/.test(clean)) {
       throw new Error("settleIntent expects a 244-byte canonical FillProof payload");
     }
@@ -278,6 +349,19 @@ export interface EvmExecutorConfig {
   privateKey: string;
   messageTransmitterV2: Hex;
   destRouter?: Hex;
+  usdcAddress?: Hex;
+  venueAdapter?: Hex;
+  nativeGasValueWei?: bigint;
+}
+
+export interface SwapAndProveResult {
+  txHash: Hex;
+  messageId: Hex | null;
+  fillProofHash: Hex | null;
+  fillProofPayloadHex: Hex | null;
+  realizedOutRaw: string | null;
+  realizedOut7d: string | null;
+  dustRaw: string | null;
 }
 
 /**
@@ -302,6 +386,37 @@ export class LiveBaseSepoliaExecutor {
     return this.account.address;
   }
 
+  get usdcAddress(): Hex | undefined {
+    return this.cfg.usdcAddress;
+  }
+
+  get venueAdapter(): Hex | undefined {
+    return this.cfg.venueAdapter;
+  }
+
+  get nativeGasValueWei(): bigint {
+    return this.cfg.nativeGasValueWei ?? 0n;
+  }
+
+  async ensureAllowance(token: Hex, spender: Hex, amount: bigint): Promise<Hex | null> {
+    const allowance = (await this.publicClient.readContract({
+      address: token,
+      abi: MockERC20Abi,
+      functionName: "allowance",
+      args: [this.account.address, spender],
+    })) as bigint;
+    if (allowance >= amount) return null;
+
+    const hash = await this.walletClient.writeContract({
+      address: token,
+      abi: MockERC20Abi,
+      functionName: "approve",
+      args: [spender, amount],
+    });
+    await this.publicClient.waitForTransactionReceipt({ hash });
+    return hash;
+  }
+
   async receiveCctpMessage(message: Hex, attestation: Hex): Promise<Hex> {
     const hash = await this.walletClient.writeContract({
       address: this.cfg.messageTransmitterV2,
@@ -324,10 +439,13 @@ export class LiveBaseSepoliaExecutor {
     swapData?: Hex;
     deadlineSec: bigint;
     nativeGasValueWei?: bigint;
-  }): Promise<Hex> {
+  }): Promise<SwapAndProveResult> {
     if (!this.cfg.destRouter) {
       throw new Error("EVM_ARB_DEST_ROUTER_ADDRESS not configured in .env");
     }
+
+    await this.ensureAllowance(params.tokenIn, this.cfg.destRouter, params.amountIn6d);
+
     const hash = await this.walletClient.writeContract({
       address: this.cfg.destRouter,
       abi: ArbiterDestRouterAbi,
@@ -345,9 +463,87 @@ export class LiveBaseSepoliaExecutor {
           deadlineSec: params.deadlineSec,
         },
       ],
-      value: params.nativeGasValueWei ?? 0n,
+      value: params.nativeGasValueWei ?? this.cfg.nativeGasValueWei ?? 0n,
     });
-    await this.publicClient.waitForTransactionReceipt({ hash });
-    return hash;
+    const receipt = await this.publicClient.waitForTransactionReceipt({ hash });
+
+    let messageId: Hex | null = null;
+    let fillProofHash: Hex | null = null;
+    let fillProofPayloadHex: Hex | null = null;
+    let realizedOutRaw: string | null = null;
+    let realizedOut7d: string | null = null;
+    let dustRaw: string | null = null;
+
+    for (const log of receipt.logs) {
+      if (!fillProofHash) {
+        try {
+          const ev = decodeEventLog({
+            abi: ArbiterDestRouterAbi,
+            data: log.data,
+            topics: log.topics,
+          });
+          if (ev.eventName === "FillExecuted") {
+            const args = ev.args as {
+              amountOutRaw: bigint;
+              normalizedOut7d: bigint;
+              dustRaw: bigint;
+              payloadHash: Hex;
+            };
+            realizedOutRaw = args.amountOutRaw.toString();
+            realizedOut7d = args.normalizedOut7d.toString();
+            dustRaw = args.dustRaw.toString();
+            fillProofHash = args.payloadHash;
+            continue;
+          }
+        } catch {
+          // not a FillExecuted log
+        }
+      }
+      if (!messageId) {
+        try {
+          const ev = decodeEventLog({
+            abi: AxelarGmpBridgeAdapterAbi,
+            data: log.data,
+            topics: log.topics,
+          });
+          if (ev.eventName === "FillProofDispatched") {
+            const args = ev.args as { messageId: Hex; payloadHash: Hex };
+            messageId = args.messageId;
+            fillProofHash = fillProofHash ?? args.payloadHash;
+            continue;
+          }
+        } catch {
+          // not a FillProofDispatched log
+        }
+      }
+      if (!fillProofPayloadHex) {
+        try {
+          const ev = decodeEventLog({
+            abi: AXELAR_GATEWAY_CONTRACT_CALL_ABI,
+            data: log.data,
+            topics: log.topics,
+          });
+          if (ev.eventName === "ContractCall") {
+            const args = ev.args as { payload: Hex; payloadHash: Hex };
+            if (args.payload.length === 490) {
+              fillProofPayloadHex = args.payload;
+              fillProofHash = fillProofHash ?? args.payloadHash;
+            }
+          }
+        } catch {
+          // not an Axelar ContractCall log
+        }
+      }
+    }
+
+    return {
+      txHash: hash,
+      messageId,
+      fillProofHash,
+      fillProofPayloadHex,
+      realizedOutRaw,
+      realizedOut7d,
+      dustRaw,
+    };
   }
 }
