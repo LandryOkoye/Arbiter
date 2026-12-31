@@ -26,6 +26,11 @@ export class PolicyCheckDto {
   @IsString()
   destChain!: string;
 
+  @ApiPropertyOptional({ example: "0x000000000000000000000000000000000000dEaD" })
+  @IsOptional()
+  @IsString()
+  destRecipient?: string;
+
   @ApiProperty({ example: "uniswap-v3" })
   @IsString()
   venue!: string;
@@ -95,6 +100,11 @@ export class UpsertPolicyDto {
   @IsArray()
   approvedChains!: string[];
 
+  @ApiPropertyOptional({ type: [String], example: ["0x000000000000000000000000000000000000dEaD"] })
+  @IsOptional()
+  @IsArray()
+  approvedRecipients?: string[];
+
   @ApiPropertyOptional({ enum: ComplianceModeDto })
   @IsOptional()
   @IsEnum(ComplianceModeDto)
@@ -135,6 +145,7 @@ export class PolicyService {
         approvedVenues: dto.approvedVenues,
         approvedIssuers: dto.approvedIssuers,
         approvedChains: dto.approvedChains,
+        approvedRecipients: dto.approvedRecipients ?? [],
         complianceMode: dto.complianceMode ?? "PERMISSIONLESS",
         paused: dto.paused ?? false,
         updatedAtMs: BigInt(Date.now()),
@@ -151,6 +162,7 @@ export class PolicyService {
         approvedVenues: dto.approvedVenues,
         approvedIssuers: dto.approvedIssuers,
         approvedChains: dto.approvedChains,
+        approvedRecipients: dto.approvedRecipients ?? [],
         complianceMode: dto.complianceMode ?? "PERMISSIONLESS",
         paused: dto.paused ?? false,
         updatedAtMs: BigInt(Date.now()),
@@ -172,6 +184,7 @@ export class PolicyService {
       approvedVenues: string[];
       approvedIssuers: string[];
       approvedChains: string[];
+      approvedRecipients?: unknown;
       complianceMode: string;
     },
     dto: PolicyCheckDto,
@@ -199,6 +212,16 @@ export class PolicyService {
     if (policy.approvedIssuers.length > 0 && !policy.approvedIssuers.includes(dto.issuer)) {
       violations.push(`Issuer "${dto.issuer}" is not approved`);
     }
+    const approvedRecipients = (policy.approvedRecipients as string[] | undefined) ?? [];
+    if (
+      approvedRecipients.length &&
+      dto.callerAddress !== dto.ownerAddress &&
+      dto.destRecipient &&
+      !approvedRecipients.includes(dto.destRecipient)
+    ) {
+      violations.push(`Destination "${dto.destRecipient}" is not approved for delegated caller`);
+    }
+
     if (policy.complianceMode === "PERMISSIONED" && !dto.complianceApproved) {
       violations.push("Permissioned RWA requires SEP-8 / AUTH_REQUIRED compliance approval");
     }

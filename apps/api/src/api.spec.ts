@@ -3,13 +3,14 @@ import { validate } from "class-validator";
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { verifyStellarMessageSignature } from "./auth/auth.module";
+import { AuthService } from "./auth/auth.module";
 import { PolicyService } from "./policy/policy.module";
-import { CreateIntentDto, IntentsService } from "./intents/intents.module";
+import { CreateIntentDto, HitlApproveDto, IntentsService } from "./intents/intents.module";
 import type { PrismaService } from "./prisma/prisma.module";
 import type { SagaStreamGateway } from "./realtime/realtime.module";
 
 describe("PolicyService.evaluateAgainstPolicy", () => {
-  const svc = new PolicyService({} as PrismaService);
+  const policySvc = new PolicyService({} as PrismaService);
   const basePolicy = {
     paused: false,
     maxTradeSize7d: "5000000000",
@@ -23,7 +24,7 @@ describe("PolicyService.evaluateAgainstPolicy", () => {
   };
 
   it("allows valid trade and flags HITL above threshold", () => {
-    const res = svc.evaluateAgainstPolicy(basePolicy, {
+    const res = policySvc.evaluateAgainstPolicy(basePolicy, {
       ownerAddress: "GOWNER",
       callerAddress: "GAGENT",
       assetId: "bAAPL",
@@ -40,8 +41,8 @@ describe("PolicyService.evaluateAgainstPolicy", () => {
   });
 
   it("blocks peg drift breach and permissioned RWA without compliance", () => {
-    const res = svc.evaluateAgainstPolicy(
-      { ...basePolicy, complianceMode: "PERMISSIONED" },
+  const res = policySvc.evaluateAgainstPolicy(
+    { ...basePolicy, complianceMode: "PERMISSIONED" },
       {
         ownerAddress: "GOWNER",
         callerAddress: "GAGENT",
@@ -61,10 +62,23 @@ describe("PolicyService.evaluateAgainstPolicy", () => {
 });
 
 describe("IntentsService", () => {
-  const svc = new IntentsService({} as PrismaService, {} as SagaStreamGateway);
+  const makeAuth = () =>
+    ({
+      verifyToken: vi.fn(async () => ({ address: "GOWNER" })),
+    } as unknown as AuthService);
+  const makePolicy = () =>
+    ({ getPolicy: vi.fn(async () => null) } as unknown as PolicyService);
+  const makeService = () =>
+    new IntentsService(
+      {} as PrismaService,
+      {} as SagaStreamGateway,
+      makeAuth(),
+      makePolicy(),
+    );
+  const service = makeService();
 
   it("computes benchmark route using Circle CCTP + Axelar GMP", () => {
-    const q = svc.computeBenchmarkQuote({
+    const q = service.computeBenchmarkQuote({
       owner: "GOWNER",
       assetId: "bAAPL",
       destChain: "base-sepolia",
@@ -81,7 +95,7 @@ describe("IntentsService", () => {
     const prisma = { $transaction: vi.fn() } as unknown as PrismaService;
     const service = new IntentsService(prisma, {} as SagaStreamGateway);
     await expect(
-      service.createIntent({
+      service.createIntent("token", {
         ownerAddress: "GOWNER",
         destChain: "base-sepolia",
         destRecipient: "0x000000000000000000000000000000000000dEaD",
@@ -94,14 +108,14 @@ describe("IntentsService", () => {
   });
 
   it("enforces valid Saga transitions", () => {
-    expect(svc.canTransition("INTENT_CREATED", "AUCTION_OPEN")).toBe(true);
-    expect(svc.canTransition("INTENT_CREATED", "TIMED_OUT")).toBe(true);
-    expect(svc.canTransition("INTENT_CREATED", "REFUNDED")).toBe(true);
-    expect(svc.canTransition("AUCTION_OPEN", "TIMED_OUT")).toBe(true);
-    expect(svc.canTransition("AUCTION_OPEN", "REFUNDED")).toBe(true);
-    expect(svc.canTransition("LEG_DISPATCHED", "TIMED_OUT")).toBe(true);
-    expect(svc.canTransition("TIMED_OUT", "REFUNDED")).toBe(true);
-    expect(svc.canTransition("INTENT_CREATED", "SETTLED")).toBe(false);
+    expect(service.canTransition("INTENT_CREATED", "AUCTION_OPEN")).toBe(true);
+    expect(service.canTransition("INTENT_CREATED", "TIMED_OUT")).toBe(true);
+    expect(service.canTransition("INTENT_CREATED", "REFUNDED")).toBe(true);
+    expect(service.canTransition("AUCTION_OPEN", "TIMED_OUT")).toBe(true);
+    expect(service.canTransition("AUCTION_OPEN", "REFUNDED")).toBe(true);
+    expect(service.canTransition("LEG_DISPATCHED", "TIMED_OUT")).toBe(true);
+    expect(service.canTransition("TIMED_OUT", "REFUNDED")).toBe(true);
+    expect(service.canTransition("INTENT_CREATED", "SETTLED")).toBe(false);
   });
 
   it("stores fill and refund deadlines with default 6-hour grace", async () => {
@@ -122,7 +136,7 @@ describe("IntentsService", () => {
     const stream = { emitSagaUpdate: vi.fn() } as unknown as SagaStreamGateway;
     const service = new IntentsService(prisma, stream);
 
-    const intent = await service.createIntent({
+    const intent = await service.createIntent("token", {
       ownerAddress: "GOWNER",
       destChain: "base-sepolia",
       destRecipient: "0x000000000000000000000000000000000000dEaD",
@@ -153,7 +167,7 @@ describe("IntentsService", () => {
       const stream = { emitSagaUpdate: vi.fn() } as unknown as SagaStreamGateway;
       const service = new IntentsService(prisma, stream);
 
-      const intent = await service.createIntent({
+      const intent = await service.createIntent("token", {
         ownerAddress: "GOWNER",
         destChain: "base-sepolia",
         destRecipient: "0x000000000000000000000000000000000000dEaD",
@@ -185,7 +199,7 @@ describe("IntentsService", () => {
       const stream = { emitSagaUpdate: vi.fn() } as unknown as SagaStreamGateway;
       const service = new IntentsService(prisma, stream);
 
-      const intent = await service.createIntent({
+      const intent = await service.createIntent("token", {
         ownerAddress: "GOWNER",
         destChain: "base-sepolia",
         destRecipient: "0x000000000000000000000000000000000000dEaD",
@@ -213,14 +227,14 @@ describe("IntentsService", () => {
       maxSlippageBps: 50,
     };
 
-    await expect(service.createIntent({ ...base, ttlSec: 0 })).rejects.toThrow(/ttlSec/);
-    await expect(service.createIntent({ ...base, ttlSec: -1 })).rejects.toThrow(/ttlSec/);
-    await expect(service.createIntent({ ...base, ttlSec: 86_401 })).rejects.toThrow(/ttlSec/);
+    await expect(service.createIntent("token", { ...base, ttlSec: 0 })).rejects.toThrow(/ttlSec/);
+    await expect(service.createIntent("token", { ...base, ttlSec: -1 })).rejects.toThrow(/ttlSec/);
+    await expect(service.createIntent("token", { ...base, ttlSec: 86_401 })).rejects.toThrow(/ttlSec/);
     await expect(
-      service.createIntent({ ...base, ttlSec: 300, auctionDurationSec: -1 }),
+      service.createIntent("token", { ...base, ttlSec: 300, auctionDurationSec: -1 }),
     ).rejects.toThrow(/auctionDurationSec/);
     await expect(
-      service.createIntent({ ...base, ttlSec: 300, auctionDurationSec: 301 }),
+      service.createIntent("token", { ...base, ttlSec: 300, auctionDurationSec: 301 }),
     ).rejects.toThrow(/auctionDurationSec/);
     expect(prisma.$transaction).not.toHaveBeenCalled();
   });
@@ -247,7 +261,7 @@ describe("IntentsService", () => {
       maxSlippageBps: 50,
     };
 
-    const atMax = await service.createIntent({
+    const atMax = await service.createIntent("token", {
       ...base,
       ttlSec: 86_400,
       auctionDurationSec: 86_400,
@@ -255,7 +269,7 @@ describe("IntentsService", () => {
     expect(atMax.fillDeadlineMs - atMax.createdAtMs).toBe(86_400_000n);
     expect(atMax.auctionDeadlineMs - atMax.createdAtMs).toBe(86_400_000n);
 
-    const zeroAuction = await service.createIntent({
+    const zeroAuction = await service.createIntent("token", {
       ...base,
       ttlSec: 300,
       auctionDurationSec: 0,
@@ -288,6 +302,135 @@ describe("IntentsService", () => {
     expect((await validate(makeDto({ ttlSec: 300, auctionDurationSec: 301 }))).length).toBeGreaterThan(
       0,
     );
+  });
+
+  it("rejects unauthenticated intent creation", async () => {
+    const dto = {
+      ownerAddress: "GOWNER",
+      destChain: "base-sepolia",
+      destRecipient: "0x000000000000000000000000000000000000dEaD",
+      assetId: "bAAPL",
+      amountIn7d: "2000000000",
+      maxSlippageBps: 50,
+    };
+    await expect(service.createIntent(undefined, dto)).rejects.toThrow(/authorization/);
+  });
+
+  it("rejects wrong owner intent creation", async () => {
+    service.auth.verifyToken.mockResolvedValueOnce({ address: "GOTHER" });
+    const dto = {
+      ownerAddress: "GOWNER",
+      destChain: "base-sepolia",
+      destRecipient: "0x000000000000000000000000000000000000dEaD",
+      assetId: "bAAPL",
+      amountIn7d: "2000000000",
+      maxSlippageBps: 50,
+    };
+    await expect(service.createIntent("token", dto)).rejects.toThrow(/themselves/);
+  });
+
+  it("rejects HITL creation without terms hash", async () => {
+    const hitlPrisma = {
+      hitlTermsApproval: {
+        findFirst: vi.fn(async () => null),
+        update: vi.fn(async () => ({})),
+      },
+    } as unknown as PrismaService;
+    const hitlSvc = new IntentsService(
+      hitlPrisma,
+      {} as SagaStreamGateway,
+      makeAuth(),
+      { getPolicy: vi.fn(async () => ({ hitlThreshold7d: "2000000000" })) } as unknown as PolicyService,
+    );
+    const dto = {
+      ownerAddress: "GOWNER",
+      destChain: "base-sepolia",
+      destRecipient: "0x000000000000000000000000000000000000dEaD",
+      assetId: "bAAPL",
+      amountIn7d: "2000000000",
+      maxSlippageBps: 50,
+    };
+    await expect(hitlSvc.createIntent("token", dto)).rejects.toThrow(/HITL terms hash/);
+  });
+
+  it("rejects HITL creation with changed terms hash", async () => {
+    const termsHashA = "0x" + "11".repeat(32);
+    const hitlPrisma = {
+      hitlTermsApproval: {
+        findFirst: vi.fn(async () => null),
+        update: vi.fn(async () => ({})),
+      },
+    } as unknown as PrismaService;
+    const hitlSvc = new IntentsService(
+      hitlPrisma,
+      {} as SagaStreamGateway,
+      makeAuth(),
+      { getPolicy: vi.fn(async () => ({ hitlThreshold7d: "2000000000" })) } as unknown as PolicyService,
+    );
+    const dto = {
+      ownerAddress: "GOWNER",
+      destChain: "base-sepolia",
+      destRecipient: "0x000000000000000000000000000000000000dEaD",
+      assetId: "bAAPL",
+      amountIn7d: "2000000000",
+      maxSlippageBps: 50,
+    };
+    await expect(hitlSvc.createIntent("token", dto)).rejects.toThrow(/HITL terms hash/);
+  });
+
+  it("rejects reused HITL approval", async () => {
+    const termsHash = "0x" + "33".repeat(32);
+    const hitlPrisma = {
+      hitlTermsApproval: {
+        findFirst: vi.fn(async () => ({ termsHash, ownerAddress: "GOWNER", used: true })),
+        update: vi.fn(async () => ({})),
+      },
+    } as unknown as PrismaService;
+    const hitlSvc = new IntentsService(
+      hitlPrisma,
+      {} as SagaStreamGateway,
+      makeAuth(),
+      { getPolicy: vi.fn(async () => ({ hitlThreshold7d: "2000000000" })) } as unknown as PolicyService,
+    );
+    const dto = {
+      ownerAddress: "GOWNER",
+      destChain: "base-sepolia",
+      destRecipient: "0x000000000000000000000000000000000000dEaD",
+      assetId: "bAAPL",
+      amountIn7d: "2000000000",
+      maxSlippageBps: 50,
+      termsHash,
+    };
+    await expect(hitlSvc.createIntent("token", dto)).rejects.toThrow(/Invalid or already used HITL approval/);
+  });
+
+  it("rejects unauthenticated HITL approval", async () => {
+    await expect(service.approveHitl("0xintent", undefined, {
+      ownerAddress: "GOWNER",
+      signature: "0x" + "00".repeat(64),
+      termsHash: "0x" + "44".repeat(32),
+    } as HitlApproveDto)).rejects.toThrow(/authorization/);
+  });
+
+  it("rejects wrong owner HITL approval", async () => {
+    service.auth.verifyToken.mockResolvedValueOnce({ address: "GOWNER" });
+    const owner = Keypair.random().publicKey();
+    await expect(service.approveHitl("0xintent", "token", {
+      ownerAddress: owner,
+      signature: "0x" + "00".repeat(64),
+      termsHash: "0x" + "44".repeat(32),
+    } as HitlApproveDto)).rejects.toThrow(/Owners can only approve/);
+  });
+
+  it("rejects bad HITL signature", async () => {
+    const owner = Keypair.random().publicKey();
+    service.auth.verifyToken.mockImplementation(async () => ({ address: owner }));
+    await expect(service.approveHitl("0xintent", "token", {
+      ownerAddress: owner,
+      signature: "0x" + "00".repeat(64),
+      termsHash: "0x" + "44".repeat(32),
+    } as HitlApproveDto)).rejects.toThrow(/Invalid HITL signature/);
+    service.auth.verifyToken.mockImplementation(async () => ({ address: "GOWNER" }));
   });
 });
 

@@ -16,10 +16,12 @@ pub trait PolicyInterface {
         env: Env,
         owner: Address,
         caller: Address,
+        intent_id: BytesN<32>,
         summary: IntentSummary,
         nav: NavSnapshot,
     ) -> PolicyCheckResult;
-    fn is_hitl_approved(env: Env, owner: Address, intent_id: BytesN<32>) -> bool;
+    fn is_hitl_approved(env: Env, owner: Address, intent_id: BytesN<32>, terms_hash: BytesN<32>) -> bool;
+    fn consume_hitl(env: Env, owner: Address, intent_id: BytesN<32>, terms_hash: BytesN<32>) -> Result<(), ArbiterError>;
     fn record_commitment(
         env: Env,
         owner: Address,
@@ -167,13 +169,14 @@ pub struct CreateIntentParams {
     pub issuer: String,
     pub asset_provenance: AssetProvenance,
     pub amount_in_7d: i128,
-    pub benchmark_price_7d: i128,
     pub min_out_raw: i128,
+    pub benchmark_price_7d: i128,
     pub max_slippage_bps: u32,
     pub route_hash: BytesN<32>,
     pub auction_duration_sec: u64,
     pub ttl_sec: u64,
     pub compliance_approved: bool,
+    pub terms_hash: BytesN<32>,
     pub nav: NavSnapshot,
 }
 
@@ -503,39 +506,52 @@ impl IntentEscrowContract {
 
         let d = deps(&env)?;
         let policy = PolicyClient::new(&env, &d.policy);
-        let check = policy.validate_intent(
-            &params.owner,
-            &params.caller,
-            &IntentSummary {
+            let summary = IntentSummary {
                 asset_id: params.asset_id.clone(),
                 dest_chain: params.dest_chain.clone(),
+                dest_recipient: params.dest_recipient.clone(),
                 venue: params.venue,
                 issuer: params.issuer,
                 amount_in_7d: params.amount_in_7d,
+                min_out_raw: params.min_out_raw,
                 max_slippage_bps: params.max_slippage_bps,
                 compliance_approved: params.compliance_approved,
-            },
-            &params.nav,
-        );
-        if !check.allowed {
-            return Err(match check.error_code {
-                1001 => ArbiterError::Paused,
-                1002 => ArbiterError::RateLimitExceeded,
-                1003 => ArbiterError::Unauthorized,
-                1010 => ArbiterError::SlippageExceeded,
-                1011 => ArbiterError::ExposureCapExceeded,
-                1012 => ArbiterError::PegDriftExceeded,
-                1013 => ArbiterError::VenueNotApproved,
-                1014 => ArbiterError::IssuerNotApproved,
-                1016 => ArbiterError::ComplianceBlocked,
-                1019 => ArbiterError::StaleOracleSnapshot,
-                1020 => ArbiterError::ChainNotSupported,
-                _ => ArbiterError::Unauthorized,
-            });
-        }
-        if check.requires_hitl && !policy.is_hitl_approved(&params.owner, &params.intent_id) {
-            return Err(ArbiterError::HitlApprovalRequired);
-        }
+                terms_hash: params.terms_hash,
+            };
+            let check = policy.validate_intent(
+                &params.owner,
+                &params.caller,
+                &params.intent_id,
+                &summary,
+                &params.nav,
+            );
+            if !check.allowed {
+                return Err(match check.error_code {
+                    1001 => ArbiterError::Paused,
+                    1002 => ArbiterError::RateLimitExceeded,
+                    1003 => ArbiterError::Unauthorized,
+                    1010 => ArbiterError::SlippageExceeded,
+                    1011 => ArbiterError::ExposureCapExceeded,
+                    1012 => ArbiterError::PegDriftExceeded,
+                    1013 => ArbiterError::VenueNotApproved,
+                    1014 => ArbiterError::IssuerNotApproved,
+                    1016 => ArbiterError::ComplianceBlocked,
+                    1019 => ArbiterError::StaleOracleSnapshot,
+                    1020 => ArbiterError::ChainNotSupported,
+                    1031 => ArbiterError::DestinationNotApproved,
+                    1034 => ArbiterError::HitlNotApproved,
+                    _ => ArbiterError::Unauthorized,
+                });
+            }
+            if check.requires_hitl {
+                if let Err(_) = policy.try_consume_hitl(
+                    &params.owner,
+                    &params.intent_id,
+                    &summary.terms_hash,
+                ) {
+                    return Err(ArbiterError::HitlNotApproved);
+                }
+            }
 
         let vault = VaultClient::new(&env, &d.vault);
         let unwound = vault.lock_escrow(&params.intent_id, &params.owner, &params.amount_in_7d);
@@ -1020,6 +1036,7 @@ mod tests {
                 approved_venues: vec![&env, String::from_str(&env, "uniswap-v3")],
                 approved_issuers: vec![&env, String::from_str(&env, "backed")],
                 approved_chains: vec![&env, String::from_str(&env, "base-sepolia")],
+                approved_recipients: vec![&env],
                 compliance_mode: arbiter_common::ComplianceMode::Permissionless,
                 paused: false,
                 updated_at_sec: 0,
@@ -1106,13 +1123,14 @@ mod tests {
             issuer: String::from_str(env, "backed"),
             asset_provenance: AssetProvenance::Canonical,
             amount_in_7d: amount_7d,
-            benchmark_price_7d: 200_000_000,
             min_out_raw: 1_000_000,
+            benchmark_price_7d: 200_000_000,
             max_slippage_bps: 50,
             route_hash: BytesN::from_array(env, &[9u8; 32]),
             auction_duration_sec: 30,
             ttl_sec: 300,
             compliance_approved: false,
+            terms_hash: BytesN::from_array(env, &[0u8; 32]),
             nav: NavSnapshot {
                 asset_id: String::from_str(env, "bAAPL"),
                 reference_price_7d: 200_000_000,
@@ -1227,14 +1245,19 @@ mod tests {
             f.escrow.open_auction(&id);
         }
 
+        let intent_id = BytesN::from_array(&f.env, &[5u8; 32]);
+        let terms_hash = BytesN::from_array(&f.env, &[0u8; 32]);
         let summary = IntentSummary {
             asset_id: String::from_str(&f.env, "bAAPL"),
             dest_chain: String::from_str(&f.env, "base-sepolia"),
+            dest_recipient: b32(&f.env, 0x33),
             venue: String::from_str(&f.env, "uniswap-v3"),
             issuer: String::from_str(&f.env, "backed"),
             amount_in_7d: 3_900_000_000,
+            min_out_raw: 1_000_000,
             max_slippage_bps: 50,
             compliance_approved: false,
+            terms_hash,
         };
         let nav = NavSnapshot {
             asset_id: String::from_str(&f.env, "bAAPL"),
@@ -1243,7 +1266,7 @@ mod tests {
             peg_drift_bps: 10,
             observed_at_sec: f.env.ledger().timestamp(),
         };
-        let committed = f.policy.validate_intent(&f.owner, &f.owner, &summary, &nav);
+        let committed = f.policy.validate_intent(&f.owner, &f.owner, &intent_id, &summary, &nav);
         assert!(!committed.allowed);
         assert_eq!(committed.error_code, ArbiterError::ExposureCapExceeded as u32);
 
@@ -1260,7 +1283,7 @@ mod tests {
             observed_at_sec: f.env.ledger().timestamp(),
             ..nav
         };
-        let released = f.policy.validate_intent(&f.owner, &f.owner, &summary, &released_nav);
+        let released = f.policy.validate_intent(&f.owner, &f.owner, &intent_id, &summary, &released_nav);
         assert!(released.allowed);
     }
 
@@ -1335,7 +1358,8 @@ mod tests {
         let res = f.escrow.try_create_intent(&params);
         assert!(res.is_err());
 
-        f.policy.approve_hitl(&f.owner, &id);
+        let hitl_terms = BytesN::from_array(&f.env, &[0u8; 32]);
+        f.policy.approve_hitl(&f.owner, &id, &hitl_terms);
         f.escrow.create_intent(&params);
         assert_eq!(f.escrow.get_intent(&id).unwrap().state, SagaState::IntentCreated);
     }

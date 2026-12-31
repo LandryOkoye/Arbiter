@@ -7,6 +7,7 @@ export const DEMO_INTENTS: Intent[] = [
   {
     intentId: "0x9f21...c801",
     owner: DEMO_OWNER_G,
+    demo: true,
     destChain: "base-sepolia",
     destRecipient: "0x000000000000000000000000000000000000dEaD",
     assetId: "bAAPL",
@@ -33,6 +34,7 @@ export const DEMO_INTENTS: Intent[] = [
   {
     intentId: "0x3c10...a4f2",
     owner: DEMO_OWNER_G,
+    demo: true,
     destChain: "base-sepolia",
     destRecipient: "0x000000000000000000000000000000000000dEaD",
     assetId: "bCSPX",
@@ -59,6 +61,7 @@ export const DEMO_INTENTS: Intent[] = [
   {
     intentId: "0x7b04...99e8",
     owner: DEMO_OWNER_G,
+    demo: true,
     destChain: "base-sepolia",
     destRecipient: "0x000000000000000000000000000000000000dEaD",
     assetId: "bAAPL",
@@ -85,6 +88,7 @@ export const DEMO_INTENTS: Intent[] = [
   {
     intentId: "0x4e88...d310",
     owner: DEMO_OWNER_G,
+    demo: true,
     destChain: "base-sepolia",
     destRecipient: "0x000000000000000000000000000000000000dEaD",
     assetId: "bCSPX",

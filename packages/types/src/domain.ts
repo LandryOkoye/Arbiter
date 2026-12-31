@@ -123,6 +123,8 @@ export interface Intent {
   refundDeadlineMs: number;
   createdAtMs: number;
   updatedAtMs: number;
+  /** Set on demo fixtures; never returned by the live API. */
+  demo?: boolean;
 }
 
 export interface CorporateAction {

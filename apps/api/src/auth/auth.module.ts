@@ -137,6 +137,44 @@ export class AuthService {
       expiresInSec: 86_400,
     };
   }
+
+  async verifyToken(token: string): Promise<{ address: string }> {
+    if (!token) {
+      throw new UnauthorizedException("Missing authorization token");
+    }
+    const parts = token.trim().split(/\s+/);
+    let raw = parts[0];
+    if (parts.length === 2 && parts[0].toLowerCase() === "bearer") {
+      raw = parts[1];
+    }
+    const jwtParts = raw.split(".");
+    if (jwtParts.length !== 3) {
+      throw new UnauthorizedException("Invalid token");
+    }
+    const secret = process.env.JWT_SECRET;
+    if (!secret || secret.length < 16) {
+      throw new Error("JWT_SECRET must be set (>= 16 chars) in environment");
+    }
+    const signature = createHmac("sha256", secret)
+      .update(`${jwtParts[0]}.${jwtParts[1]}`)
+      .digest("base64url");
+    if (signature !== jwtParts[2]) {
+      throw new UnauthorizedException("Invalid token signature");
+    }
+    let payload: { address?: string; exp?: number };
+    try {
+      payload = JSON.parse(Buffer.from(jwtParts[1], "base64").toString("utf8"));
+    } catch {
+      throw new UnauthorizedException("Invalid token payload");
+    }
+    if (payload.exp && Math.floor(Date.now() / 1000) >= payload.exp) {
+      throw new UnauthorizedException("Token expired");
+    }
+    if (!payload.address) {
+      throw new UnauthorizedException("Invalid token subject");
+    }
+    return { address: payload.address };
+  }
 }
 
 @ApiTags("auth")

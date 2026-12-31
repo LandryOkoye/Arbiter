@@ -113,6 +113,7 @@ export default function TerminalPage() {
   const [sagaState, setSagaState] = useState<SagaState>("INTENT_CREATED");
   const [running, setRunning] = useState(false);
   const [submitNote, setSubmitNote] = useState<string | null>(null);
+  const [destRecipient, setDestRecipient] = useState("");
 
   const [flowMetric, setFlowMetric] = useState<FlowMetricKey>("NOTIONAL");
   const [flowRange, setFlowRange] = useState<FlowRangeKey>("WEEKLY");
@@ -133,7 +134,12 @@ export default function TerminalPage() {
   const amountNum = Number(amount || "0");
   const slippageNum = Number(slippage || "0");
   const requiresHitl = amountNum >= 2000;
-  const allowed = amountNum > 0 && amountNum <= 5000 && slippageNum >= 0 && slippageNum <= 100;
+  const allowed =
+    amountNum > 0 &&
+    amountNum <= 5000 &&
+    slippageNum >= 0 &&
+    slippageNum <= 100 &&
+    /^0x[0-9a-fA-F]{40}$/.test(destRecipient);
   const refPrice = asset === "bCSPX" ? 580 : 200;
   const expectedShares = amountNum > 0 ? ((amountNum * 0.9975) / refPrice).toFixed(4) : "0.0000";
 
@@ -142,6 +148,9 @@ export default function TerminalPage() {
   if (amountNum > 5000) violations.push("Exceeds policy passport max trade size ($5,000.00)");
   if (slippageNum < 0) violations.push("Slippage bps cannot be negative");
   if (slippageNum > 100) violations.push("Slippage exceeds policy passport cap (100 bps)");
+  if (destRecipient && !/^0x[0-9a-fA-F]{40}$/.test(destRecipient)) {
+    violations.push("Destination recipient must be a valid EVM address");
+  }
 
   const flowPoints = DEMO_FLOW_SERIES[flowRange][flowMetric];
   const rawMax = Math.max(...flowPoints.map((p) => p.value), 1);
@@ -217,7 +226,7 @@ export default function TerminalPage() {
           body: JSON.stringify({
             ownerAddress: wallet.address,
             destChain: "base-sepolia",
-            destRecipient: "0xbDD5A7a963EcA056f5A416268B1C2AC833E3e432",
+            destRecipient,
             assetId: asset,
             venue: "mock-rwa",
             issuer: "backed",
@@ -461,26 +470,36 @@ export default function TerminalPage() {
                   <option value="bCSPX">bCSPX — Backed S&amp;P 500 (Base Sepolia)</option>
                 </select>
               </div>
-              <div className="grid-2">
-                <div className="field">
-                  <label htmlFor="amount-input">Spend (USDC)</label>
-                  <input
-                    id="amount-input"
-                    className="input mono"
-                    value={amount}
-                    onChange={(e) => setAmount(e.target.value)}
-                  />
+                <div className="grid-2">
+                  <div className="field">
+                    <label htmlFor="amount-input">Spend (USDC)</label>
+                    <input
+                      id="amount-input"
+                      className="input mono"
+                      value={amount}
+                      onChange={(e) => setAmount(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="slippage-input">Max slippage (bps)</label>
+                    <input
+                      id="slippage-input"
+                      className="input mono"
+                      value={slippage}
+                      onChange={(e) => setSlippage(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="dest-recipient-input">Destination recipient</label>
+                    <input
+                      id="dest-recipient-input"
+                      className="input mono"
+                      value={destRecipient}
+                      onChange={(e) => setDestRecipient(e.target.value)}
+                      placeholder="0x..."
+                    />
+                  </div>
                 </div>
-                <div className="field">
-                  <label htmlFor="slippage-input">Max slippage (bps)</label>
-                  <input
-                    id="slippage-input"
-                    className="input mono"
-                    value={slippage}
-                    onChange={(e) => setSlippage(e.target.value)}
-                  />
-                </div>
-              </div>
               <div className="field" style={{ marginBottom: 0 }}>
                 <label htmlFor="gear-select">Execution gear</label>
                 <select

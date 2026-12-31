@@ -1,4 +1,4 @@
-use soroban_sdk::{contracttype, Address, Bytes, String};
+use soroban_sdk::{contracttype, Address, Bytes, BytesN, String};
 
 #[contracttype]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -74,17 +74,27 @@ pub struct NavSnapshot {
     pub observed_at_sec: u64,
 }
 
+/// Hash of intent terms used to bind HITL approval to a specific actionable intent.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HitlRecord {
+    pub terms_hash: BytesN<32>,
+}
+
 /// Summary validated by `policy-passport` (usable by Arbiter AND external AI agents/bots).
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IntentSummary {
     pub asset_id: String,
     pub dest_chain: String,
+    pub dest_recipient: BytesN<32>,
     pub venue: String,
     pub issuer: String,
     pub amount_in_7d: i128,
+    pub min_out_raw: i128,
     pub max_slippage_bps: u32,
     pub compliance_approved: bool,
+    pub terms_hash: BytesN<32>,
 }
 
 #[contracttype]

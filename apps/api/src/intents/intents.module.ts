@@ -3,12 +3,14 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   Injectable,
   Module,
   NotFoundException,
   Param,
   Post,
   Query,
+  UnauthorizedException,
 } from "@nestjs/common";
 import { ApiProperty, ApiPropertyOptional, ApiTags } from "@nestjs/swagger";
 import {
@@ -17,16 +19,20 @@ import {
   IsString,
   Max,
   Min,
+  MinLength,
   Validate,
   ValidationArguments,
   ValidatorConstraint,
   ValidatorConstraintInterface,
 } from "class-validator";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { evmAddressToBytes32 } from "@arbiter/types";
+import { verifyStellarMessageSignature } from "../auth/auth.module";
 import { PrismaService } from "../prisma/prisma.module";
 import { SagaStreamGateway } from "../realtime/realtime.module";
 import { MAX_TTL_SEC, resolveRefundGraceSec } from "@arbiter/config";
+import { AuthService } from "../auth/auth.module";
+import { PolicyService } from "../policy/policy.module";
 
 const VALID_TRANSITIONS: Record<string, string[]> = {
   INTENT_CREATED: ["AUCTION_OPEN", "TIMED_OUT", "REFUNDED"],
@@ -125,24 +131,61 @@ export class CreateIntentDto {
   @Min(1)
   @Max(MAX_TTL_SEC)
   ttlSec?: number;
+
+  @ApiPropertyOptional({ example: "0x" + "00".repeat(32) })
+  @IsOptional()
+  @IsString()
+  termsHash?: string;
 }
 
 class HitlApproveDto {
   @ApiProperty()
   @IsString()
-  ownerAddress!: string;
+  intentId?: string;
 
   @ApiProperty()
   @IsString()
+  ownerAddress!: string;
+
+  @ApiProperty({ description: "64-byte Ed25519 signature (hex or base64)" })
+  @IsString()
+  @MinLength(64)
   signature!: string;
+
+  @ApiProperty({ example: "0x" + "00".repeat(32) })
+  @IsString()
+  termsHash!: string;
 }
 
 @Injectable()
 export class IntentsService {
+  authVerifier?: AuthService;
+  auth: AuthService;
+  private prisma: PrismaService;
+  private stream: SagaStreamGateway;
+  private policy: PolicyService;
+
   constructor(
-    private readonly prisma: PrismaService,
-    private readonly stream: SagaStreamGateway,
-  ) {}
+    prisma: PrismaService,
+    stream: SagaStreamGateway,
+    auth: AuthService,
+    policy: PolicyService,
+  ) {
+    this.prisma = prisma;
+    this.stream = stream;
+    this.auth = auth;
+    this.authVerifier = auth;
+    this.policy = policy;
+  }
+
+  private async authenticatedCaller(accessToken?: string): Promise<string> {
+    if (!accessToken) {
+      throw new UnauthorizedException("Missing authorization token");
+    }
+    const verifier = this.authVerifier ?? this.auth;
+    const caller = await verifier.verifyToken(accessToken);
+    return caller.address;
+  }
 
   computeBenchmarkQuote(dto: QuoteBenchmarkDto) {
     const amountIn7d = BigInt(dto.amountIn7d);
@@ -203,9 +246,35 @@ export class IntentsService {
     };
   }
 
-  async createIntent(dto: CreateIntentDto) {
+  async createIntent(accessToken: string | undefined, dto: CreateIntentDto) {
+    const caller = await this.authenticatedCaller(accessToken);
+    if (dto.ownerAddress !== caller) {
+      throw new UnauthorizedException("Owners can only create intents for themselves");
+    }
+
     const ttlSec = dto.ttlSec ?? DEFAULT_TTL_SEC;
     const auctionDurationSec = dto.auctionDurationSec ?? DEFAULT_AUCTION_DURATION_SEC;
+
+    const policy = await this.policy.getPolicy(dto.ownerAddress);
+    const hitlThreshold = policy ? BigInt(policy.hitlThreshold7d) : 0n;
+    const amount = BigInt(dto.amountIn7d);
+    if (hitlThreshold > 0n && amount >= hitlThreshold) {
+      if (!dto.termsHash) {
+        throw new BadRequestException("HITL terms hash is required for this intent");
+      }
+      const approval = await this.prisma.hitlTermsApproval.findFirst({
+        where: { termsHash: dto.termsHash, ownerAddress: dto.ownerAddress },
+      });
+      if (!approval || approval.used) {
+        throw new BadRequestException("Invalid or already used HITL approval");
+      }
+      await this.prisma.hitlTermsApproval.update({
+        where: {
+          termsHash_ownerAddress: { termsHash: dto.termsHash, ownerAddress: dto.ownerAddress },
+        },
+        data: { used: true, usedAtMs: BigInt(Date.now()) },
+      });
+    }
     if (!Number.isInteger(ttlSec) || ttlSec < 1 || ttlSec > MAX_TTL_SEC) {
       throw new BadRequestException(`ttlSec must be an integer between 1 and ${MAX_TTL_SEC}`);
     }
@@ -316,13 +385,33 @@ export class IntentsService {
     return intent;
   }
 
-  async approveHitl(intentId: string, dto: HitlApproveDto) {
-    await this.getIntent(intentId);
-    return this.prisma.hitlApproval.upsert({
-      where: { intentId_ownerAddress: { intentId, ownerAddress: dto.ownerAddress } },
-      update: { signature: dto.signature, approvedAtMs: BigInt(Date.now()) },
+  async approveHitl(intentId: string, accessToken: string | undefined, dto: HitlApproveDto) {
+    const caller = await this.authenticatedCaller(accessToken);
+    if (dto.ownerAddress !== caller) {
+      throw new UnauthorizedException("Owners can only approve HITL for their own intents");
+    }
+    const validSignature = verifyStellarMessageSignature(dto.ownerAddress, dto.termsHash, dto.signature);
+    if (!validSignature) {
+      throw new UnauthorizedException("Invalid HITL signature");
+    }
+
+    const existing = await this.prisma.hitlTermsApproval.findFirst({
+      where: { termsHash: dto.termsHash, ownerAddress: dto.ownerAddress },
+    });
+    if (existing?.used) {
+      throw new BadRequestException("HITL approval already used");
+    }
+
+    return this.prisma.hitlTermsApproval.upsert({
+      where: { termsHash_ownerAddress: { termsHash: dto.termsHash, ownerAddress: dto.ownerAddress } },
+      update: {
+        ownerAddress: dto.ownerAddress,
+        signature: dto.signature,
+        approvedAtMs: BigInt(Date.now()),
+        used: false,
+      },
       create: {
-        intentId,
+        termsHash: dto.termsHash,
         ownerAddress: dto.ownerAddress,
         signature: dto.signature,
         approvedAtMs: BigInt(Date.now()),
@@ -351,8 +440,8 @@ export class IntentsController {
   }
 
   @Post("intents")
-  create(@Body() dto: CreateIntentDto) {
-    return this.intents.createIntent(dto);
+  create(@Body() dto: CreateIntentDto, @Headers("authorization") accessToken?: string) {
+    return this.intents.createIntent(accessToken, dto);
   }
 
   @Get("intents")
@@ -366,8 +455,12 @@ export class IntentsController {
   }
 
   @Post("intents/:id/hitl-approve")
-  approve(@Param("id") id: string, @Body() dto: HitlApproveDto) {
-    return this.intents.approveHitl(id, dto);
+  approve(
+    @Param("id") id: string,
+    @Body() dto: HitlApproveDto,
+    @Headers("authorization") accessToken?: string,
+  ) {
+    return this.intents.approveHitl(id, accessToken, dto);
   }
 }
 

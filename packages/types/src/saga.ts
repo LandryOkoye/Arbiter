@@ -76,4 +76,8 @@ export enum ArbiterErrorCode {
   TokenNotRegistered = 1028,
   SolverNotRegistered = 1029,
   FillerNotAllowed = 1030,
+  DestinationNotApproved = 1031,
+  HitlTermsMismatch = 1032,
+  HitlAlreadyUsed = 1033,
+  HitlNotApproved = 1034,
 }
