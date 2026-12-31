@@ -214,6 +214,24 @@ model HitlTermsApproval {
   @@index([termsHash, ownerAddress, used])
 }
 
+model IssuedIntent {
+  id            String   @id @default(cuid())
+  intentId      String   @unique
+  termsHash     String
+  ownerAddress  String
+  assetId       String
+  destChain     String
+  destRecipient String
+  amountIn7d    String
+  minOutRaw     String
+  expiresAtMs   BigInt
+  used          Boolean  @default(false)
+  usedAtMs      BigInt?
+  createdAt     DateTime @default(now())
+
+  @@index([termsHash, ownerAddress, used])
+}
+
 model CorporateAction {
   id               String              @id @default(cuid())
   actionId         String              @unique

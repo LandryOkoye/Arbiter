@@ -63,7 +63,7 @@ pub enum CorporateActionKind {
     Rebase = 2,
 }
 
-/// Snapshot passed to Policy & Risk Passport to enforce peg-drift circuit breakers.
+/// Unsigned NAV snapshot fields shared by the signed oracle payload.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NavSnapshot {
@@ -72,6 +72,18 @@ pub struct NavSnapshot {
     pub spot_price_7d: i128,
     pub peg_drift_bps: u32,
     pub observed_at_sec: u64,
+}
+
+/// Oracle-signed NAV snapshot consumed by Policy & Risk Passport and intent escrow.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignedNavSnapshot {
+    pub asset_id: String,
+    pub reference_price_7d: i128,
+    pub spot_price_7d: i128,
+    pub peg_drift_bps: u32,
+    pub observed_at_sec: u64,
+    pub signature: BytesN<64>,
 }
 
 /// Hash of intent terms used to bind HITL approval to a specific actionable intent.
@@ -93,7 +105,6 @@ pub struct IntentSummary {
     pub amount_in_7d: i128,
     pub min_out_raw: i128,
     pub max_slippage_bps: u32,
-    pub compliance_approved: bool,
     pub terms_hash: BytesN<32>,
 }
 

@@ -1,4 +1,5 @@
-import { Module } from "@nestjs/common";
+import { Module, type OnModuleInit } from "@nestjs/common";
+import { assertNavOracleConfigured } from "./oracle/nav-oracle";
 import { AuthModule } from "./auth/auth.module";
 import { HealthModule } from "./health/health.module";
 import { IntentsModule } from "./intents/intents.module";
@@ -24,4 +25,8 @@ import { TreasuryModule } from "./treasury/treasury.module";
     HealthModule,
   ],
 })
-export class AppModule {}
+export class AppModule implements OnModuleInit {
+  onModuleInit() {
+    assertNavOracleConfigured();
+  }
+}

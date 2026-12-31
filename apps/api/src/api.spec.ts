@@ -1,6 +1,7 @@
 import { Keypair } from "@stellar/stellar-sdk";
 import { validate } from "class-validator";
 import { createHash } from "node:crypto";
+import { getAssetConfig, normalize7ToDecimals } from "@arbiter/config";
 import { computeTermsHash, evmAddressToBytes32 } from "@arbiter/types";
 import { describe, expect, it, vi } from "vitest";
 import { verifyStellarMessageSignature } from "./auth/auth.module";
@@ -12,9 +13,20 @@ import {
   HitlApproveDto,
   IntentsService,
 } from "./intents/intents.module";
+import {
+  encodeNavSnapshotPayload,
+  getNavOraclePublicKeyHex,
+  signNavSnapshot,
+  verifySignedNavSnapshot,
+} from "./oracle/nav-oracle";
 import { SolversService } from "./solvers/solvers.module";
 import type { PrismaService } from "./prisma/prisma.module";
 import type { SagaStreamGateway } from "./realtime/realtime.module";
+
+const TEST_NAV_ORACLE_SECRET = "SBBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEE5BQ";
+const TEST_NAV_ORACLE_PUBLIC_KEY = "GAQVF6GRTN4R2JCFGJBOCXZOVNWLPT72PNVF5UYAS6LA4BUYQHNRET46";
+const TEST_NAV_ORACLE_PUBLIC_KEY_HEX = "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12";
+process.env.NAV_ORACLE_SECRET = TEST_NAV_ORACLE_SECRET;
 
 describe("PolicyService.evaluateAgainstPolicy", () => {
   const policySvc = new PolicyService({} as PrismaService, {} as never, {} as AuthService);
@@ -47,24 +59,80 @@ describe("PolicyService.evaluateAgainstPolicy", () => {
     expect(res.violations).toHaveLength(0);
   });
 
-  it("blocks peg drift breach and permissioned RWA without compliance", () => {
-  const res = policySvc.evaluateAgainstPolicy(
-    { ...basePolicy, complianceMode: "PERMISSIONED" },
-      {
-        ownerAddress: "GOWNER",
-        callerAddress: "GAGENT",
-        assetId: "bAAPL",
-        destChain: "base-sepolia",
-        venue: "mock-rwa",
-        issuer: "backed",
-        amountIn7d: "1000000000",
-        maxSlippageBps: 50,
-        pegDriftBps: 80,
-        complianceApproved: false,
-      },
+  it("ignores caller-supplied peg/compliance inputs and trusts the signed snapshot", () => {
+    const ignored = policySvc.evaluateAgainstPolicy(basePolicy, {
+      ownerAddress: "GOWNER",
+      callerAddress: "GAGENT",
+      assetId: "bAAPL",
+      destChain: "base-sepolia",
+      venue: "mock-rwa",
+      issuer: "backed",
+      amountIn7d: "1000000000",
+      maxSlippageBps: 50,
+      pegDriftBps: 80,
+      complianceApproved: false,
+    });
+    expect(ignored.allowed).toBe(true);
+    expect(ignored.violations).toHaveLength(0);
+  });
+
+  it("blocks permissioned policy mode and permissioned assets in M1", () => {
+    const dto = {
+      ownerAddress: "GOWNER",
+      callerAddress: "GAGENT",
+      assetId: "bAAPL",
+      destChain: "base-sepolia",
+      venue: "mock-rwa",
+      issuer: "backed",
+      amountIn7d: "1000000000",
+      maxSlippageBps: 50,
+      complianceApproved: true,
+    };
+    const mode = policySvc.evaluateAgainstPolicy(
+      { ...basePolicy, complianceMode: "PERMISSIONED" },
+      dto,
     );
-    expect(res.allowed).toBe(false);
-    expect(res.violations.length).toBe(2);
+    expect(mode.allowed).toBe(false);
+    expect(mode.violations.some((v) => /compliance mode/i.test(v))).toBe(true);
+
+    const permissionedAsset = policySvc.evaluateAgainstPolicy(basePolicy, {
+      ...dto,
+      assetId: "USDY",
+    });
+    expect(permissionedAsset.allowed).toBe(false);
+    expect(permissionedAsset.violations.some((v) => /permissioned/i.test(v))).toBe(true);
+  });
+});
+
+describe("Signed NAV oracle shared vector", () => {
+  it("matches the Rust vector for payload, public key and signature", () => {
+    const signer = Keypair.fromSecret(TEST_NAV_ORACLE_SECRET);
+    expect(signer.publicKey()).toBe(TEST_NAV_ORACLE_PUBLIC_KEY);
+    expect(Buffer.from(signer.rawPublicKey()).toString("hex")).toBe(TEST_NAV_ORACLE_PUBLIC_KEY_HEX);
+
+    const snapshot = {
+      assetId: "bAAPL",
+      referencePrice7d: "2000000000",
+      spotPrice7d: "2000200000",
+      pegDriftBps: 10,
+      observedAtMs: 1_700_000_000_000,
+      source: "arbiter-nav-oracle",
+    };
+    const payload = encodeNavSnapshotPayload(snapshot);
+    expect(payload.toString("hex")).toBe(
+      "4152424e05624141504c000000000000000000000000773594000000000000000000000000007738a1400000000a000000006553f100",
+    );
+    const signed = signNavSnapshot(snapshot, signer);
+    expect(signed.signature).toBe(
+      "0xf6d6117d03695863962aa8da1f9a148072638f7e2ea986729b950691aa1580dd1625d0979f2a7ff852a8dcf5d8b2e321f0686c3db3b841806a451ac13cc4f802",
+    );
+    expect(signed.oraclePublicKeyHex).toBe(TEST_NAV_ORACLE_PUBLIC_KEY_HEX);
+    expect(
+      verifySignedNavSnapshot(signed, {
+        expectedOraclePublicKey: TEST_NAV_ORACLE_PUBLIC_KEY,
+        expectedOraclePublicKeyHex: TEST_NAV_ORACLE_PUBLIC_KEY_HEX,
+      }),
+    ).toBe(true);
   });
 });
 
@@ -93,7 +161,7 @@ describe("IntentsService", () => {
     maxSlippageBps: 50,
   };
 
-  it("computes benchmark route using Circle CCTP + Axelar GMP", () => {
+  it("computes benchmark route using Circle CCTP + Axelar GMP at the $200 reference price", () => {
     const q = service.computeBenchmarkQuote({
       owner: "GOWNER",
       assetId: "bAAPL",
@@ -103,8 +171,107 @@ describe("IntentsService", () => {
     });
     expect(q.capitalRail).toBe("CIRCLE_CCTP");
     expect(q.messagingRail).toBe("AXELAR_GMP");
+    expect(q.benchmarkPrice7d).toBe("2000000000");
+    expect(q.expectedOut7d).toBe("9975000");
+    expect(q.expectedOutRaw).toBe("997500000000000000");
+    expect(q.minOutRaw).toBe("992512500000000000");
+    expect(q.assetDecimals).toBe(18);
     expect(BigInt(q.minOutRaw) < BigInt(q.expectedOutRaw)).toBe(true);
     expect(q.routeHash.startsWith("0x")).toBe(true);
+  });
+
+  it("quote minOutRaw satisfies the contract fee-allowance bound", () => {
+    const q = service.computeBenchmarkQuote({
+      owner: "GOWNER",
+      assetId: "bAAPL",
+      destChain: "base-sepolia",
+      amountIn7d: "2000000000",
+      maxSlippageBps: 50,
+    });
+    const asset = getAssetConfig("bAAPL")!;
+    const expectedOut7d =
+      (BigInt(baseDto.amountIn7d) * 10_000_000n) / BigInt(q.navSnapshot.referencePrice7d);
+    const expectedOutRaw = normalize7ToDecimals(expectedOut7d, asset.decimals);
+    const feeAllowanceBps = 25n;
+    const contractBound =
+      (expectedOutRaw * (10_000n - BigInt(baseDto.maxSlippageBps) - feeAllowanceBps)) / 10_000n;
+    expect(BigInt(q.minOutRaw)).toBeGreaterThanOrEqual(contractBound);
+
+    for (const amountIn7d of ["1000", "1000000", "2000000000"]) {
+      const small = service.computeBenchmarkQuote({
+        owner: "GOWNER",
+        assetId: "bAAPL",
+        destChain: "base-sepolia",
+        amountIn7d,
+        maxSlippageBps: 0,
+      });
+      const grossExpectedOut7d = (BigInt(amountIn7d) * 10_000_000n) / BigInt(small.navSnapshot.referencePrice7d);
+      const grossExpectedOutRaw = normalize7ToDecimals(grossExpectedOut7d, asset.decimals);
+      const smallBound = (grossExpectedOutRaw * (10_000n - feeAllowanceBps)) / 10_000n;
+      expect(BigInt(small.minOutRaw)).toBeGreaterThanOrEqual(smallBound);
+    }
+  });
+
+  it("returns a verifiable signed NAV snapshot and rejects tampering/staleness", () => {
+    const q = service.computeBenchmarkQuote({
+      owner: "GOWNER",
+      assetId: "bAAPL",
+      destChain: "base-sepolia",
+      amountIn7d: "2000000000",
+      maxSlippageBps: 50,
+    });
+    expect(q.navSnapshot.referencePrice7d).toBe("2000000000");
+    expect(
+      verifySignedNavSnapshot(q.navSnapshot, {
+        expectedOraclePublicKeyHex: getNavOraclePublicKeyHex(),
+        maxAgeMs: 300_000,
+      }),
+    ).toBe(true);
+
+    const forged = { ...q.navSnapshot, referencePrice7d: "1" };
+    expect(verifySignedNavSnapshot(forged)).toBe(false);
+
+    const stale = { ...q.navSnapshot, observedAtMs: Date.now() - 10 * 60_000 };
+    expect(verifySignedNavSnapshot(stale, { maxAgeMs: 300_000 })).toBe(false);
+  });
+
+  it("prevents a different oracle key from forging a snapshot", () => {
+    const q = service.computeBenchmarkQuote({
+      owner: "GOWNER",
+      assetId: "bAAPL",
+      destChain: "base-sepolia",
+      amountIn7d: "2000000000",
+      maxSlippageBps: 50,
+    });
+    const other = Keypair.random();
+    const forged = signNavSnapshot(q.navSnapshot, other);
+    expect(forged.oraclePublicKey).not.toBe(q.navSnapshot.oraclePublicKey);
+    expect(
+      verifySignedNavSnapshot(forged, {
+        expectedOraclePublicKeyHex: getNavOraclePublicKeyHex(),
+      }),
+    ).toBe(false);
+  });
+
+  it("rejects unsupported and permissioned assets", () => {
+    expect(() =>
+      service.computeBenchmarkQuote({
+        owner: "GOWNER",
+        assetId: "USDY",
+        destChain: "base-sepolia",
+        amountIn7d: "2000000000",
+        maxSlippageBps: 50,
+      }),
+    ).toThrow(/Permissioned asset/);
+    expect(() =>
+      service.computeBenchmarkQuote({
+        owner: "GOWNER",
+        assetId: "NOPE",
+        destChain: "base-sepolia",
+        amountIn7d: "2000000000",
+        maxSlippageBps: 50,
+      }),
+    ).toThrow(/Unsupported asset/);
   });
 
   it("rejects amountIn7d not divisible by 10 before storing an intent", async () => {
@@ -127,21 +294,30 @@ describe("IntentsService", () => {
     expect(service.canTransition("INTENT_CREATED", "SETTLED")).toBe(false);
   });
 
-  function makeTxPrisma() {
+  function makeTxPrisma(opts: { issued?: Record<string, unknown> | null; issuedUpdateCount?: number } = {}) {
+    const issuedFindFirst = vi.fn(async () => opts.issued ?? null);
+    const issuedUpdateMany = vi.fn(async () => ({
+      count: opts.issuedUpdateCount ?? (opts.issued ? 1 : 0),
+    }));
     return {
-      $transaction: vi.fn(async (fn: any) => {
-        const tx = {
-          intent: { create: vi.fn(async (data: any) => ({ ...data.data })) },
-          intentEvent: { create: vi.fn(async (d: any) => d) },
-          railJob: { create: vi.fn(async (d: any) => d) },
-        };
-        return fn(tx);
-      }),
-    } as unknown as PrismaService;
+      issuedFindFirst,
+      issuedUpdateMany,
+      prisma: {
+        $transaction: vi.fn(async (fn: any) => {
+          const tx = {
+            intent: { create: vi.fn(async (data: any) => ({ ...data.data })) },
+            intentEvent: { create: vi.fn(async (d: any) => d) },
+            railJob: { create: vi.fn(async (d: any) => d) },
+            issuedIntent: { findFirst: issuedFindFirst, updateMany: issuedUpdateMany },
+          };
+          return fn(tx);
+        }),
+      } as unknown as PrismaService,
+    };
   }
 
   it("stores fill and refund deadlines with default 6-hour grace", async () => {
-    const prisma = makeTxPrisma();
+    const { prisma } = makeTxPrisma();
     const stream = { emitSagaUpdate: vi.fn() } as unknown as SagaStreamGateway;
     const svc = new IntentsService(prisma, stream, makeAuth(), makePolicy());
 
@@ -154,7 +330,7 @@ describe("IntentsService", () => {
   it("uses overridden REFUND_GRACE_SEC when creating an intent", async () => {
     vi.stubEnv("REFUND_GRACE_SEC", "900");
     try {
-      const prisma = makeTxPrisma();
+      const { prisma } = makeTxPrisma();
       const stream = { emitSagaUpdate: vi.fn() } as unknown as SagaStreamGateway;
       const svc = new IntentsService(prisma, stream, makeAuth(), makePolicy());
 
@@ -169,7 +345,7 @@ describe("IntentsService", () => {
   it("treats blank REFUND_GRACE_SEC as unset when creating an intent", async () => {
     vi.stubEnv("REFUND_GRACE_SEC", "");
     try {
-      const prisma = makeTxPrisma();
+      const { prisma } = makeTxPrisma();
       const stream = { emitSagaUpdate: vi.fn() } as unknown as SagaStreamGateway;
       const svc = new IntentsService(prisma, stream, makeAuth(), makePolicy());
 
@@ -199,7 +375,7 @@ describe("IntentsService", () => {
   });
 
   it("accepts ttlSec and auctionDurationSec at their boundaries", async () => {
-    const prisma = makeTxPrisma();
+    const { prisma } = makeTxPrisma();
     const stream = { emitSagaUpdate: vi.fn() } as unknown as SagaStreamGateway;
     const svc = new IntentsService(prisma, stream, makeAuth(), makePolicy());
 
@@ -337,8 +513,10 @@ describe("IntentsService", () => {
     ).rejects.toThrow(/Intent ID does not match HITL approval/);
   });
 
-  it("uses the terms-issued intentId for non-HITL creation", async () => {
-    const prisma = makeTxPrisma();
+  it("uses and consumes a terms-issued intentId for non-HITL creation", async () => {
+    const { prisma, issuedFindFirst, issuedUpdateMany } = makeTxPrisma({
+      issued: { id: "issued-1" },
+    });
     const svc = new IntentsService(
       prisma,
       {} as SagaStreamGateway,
@@ -348,6 +526,66 @@ describe("IntentsService", () => {
     const issued = `0x${"ef".repeat(32)}`;
     const intent = await svc.createIntent("token", { ...baseDto, intentId: issued });
     expect(intent.intentId).toBe(issued);
+    const [findArg] = issuedFindFirst.mock.calls[0] as unknown as [any];
+    expect(findArg.where.intentId).toBe(issued);
+    expect(findArg.where.ownerAddress).toBe("GOWNER");
+    expect(findArg.where.used).toBe(false);
+    expect(typeof findArg.where.termsHash).toBe("string");
+    expect(issuedUpdateMany).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects an unissued or expired non-HITL intentId", async () => {
+    const { prisma, issuedUpdateMany } = makeTxPrisma();
+    const svc = new IntentsService(
+      prisma,
+      {} as SagaStreamGateway,
+      makeAuth(),
+      makePolicy(),
+    );
+    await expect(
+      svc.createIntent("token", {
+        ...baseDto,
+        intentId: `0x${"ef".repeat(32)}`,
+      }),
+    ).rejects.toThrow(/not issued to this owner/);
+    expect(issuedUpdateMany).not.toHaveBeenCalled();
+  });
+
+  it("rejects a non-HITL intentId already consumed concurrently", async () => {
+    const { prisma } = makeTxPrisma({ issued: { id: "issued-1" }, issuedUpdateCount: 0 });
+    const svc = new IntentsService(
+      prisma,
+      {} as SagaStreamGateway,
+      makeAuth(),
+      makePolicy(),
+    );
+    await expect(
+      svc.createIntent("token", {
+        ...baseDto,
+        intentId: `0x${"ef".repeat(32)}`,
+      }),
+    ).rejects.toThrow(/already been used/);
+  });
+
+  it("persists a non-HITL issued intent and returns signed NAV terms", async () => {
+    const createIssued = vi.fn(async (args: any) => args.data);
+    const prisma = { issuedIntent: { create: createIssued } } as unknown as PrismaService;
+    const svc = new IntentsService(
+      prisma,
+      {} as SagaStreamGateway,
+      makeAuth(),
+      makePolicy(),
+    );
+    const res = await svc.buildTerms("token", baseDto);
+    expect(res.requiresHitl).toBe(false);
+    expect(res.expiresAtMs).toBeGreaterThan(Date.now());
+    expect(res.navSnapshot.referencePrice7d).toBe("2000000000");
+    expect(verifySignedNavSnapshot(res.navSnapshot)).toBe(true);
+    expect(createIssued).toHaveBeenCalledTimes(1);
+    const created = createIssued.mock.calls[0][0].data;
+    expect(created.intentId).toBe(res.intentId);
+    expect(created.minOutRaw).toBe("992512500000000000");
+    expect(created.termsHash).toBe(res.termsHash);
   });
 
   it("rejects unauthenticated HITL approval", async () => {

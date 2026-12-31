@@ -34,6 +34,7 @@ dependencies = [
 name = "arbiter-common"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "soroban-sdk",
 ]
 
@@ -995,6 +996,7 @@ version = "0.1.0"
 dependencies = [
  "arbiter-common",
  "clearing-ledger",
+ "ed25519-dalek",
  "messaging-adapter",
  "policy-passport",
  "soroban-sdk",
@@ -1332,6 +1334,7 @@ name = "policy-passport"
 version = "0.1.0"
 dependencies = [
  "arbiter-common",
+ "ed25519-dalek",
  "soroban-sdk",
 ]
 

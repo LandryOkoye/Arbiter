@@ -49,6 +49,14 @@ async function waitForHealth(base, child, output) {
 }
 
 async function postJson(base, path, body, token) {
+  const res = await postRaw(base, path, body, token);
+  if (!res.ok) {
+    throw new Error(`${path} returned ${res.status}: ${res.text}`);
+  }
+  return JSON.parse(res.text);
+}
+
+async function postRaw(base, path, body, token) {
   const headers = { "Content-Type": "application/json" };
   if (token) headers.Authorization = `Bearer ${token}`;
   const res = await fetch(`${base}${path}`, {
@@ -56,11 +64,7 @@ async function postJson(base, path, body, token) {
     headers,
     body: JSON.stringify(body),
   });
-  const text = await res.text();
-  if (!res.ok) {
-    throw new Error(`${path} returned ${res.status}: ${text}`);
-  }
-  return JSON.parse(text);
+  return { ok: res.ok, status: res.status, text: await res.text() };
 }
 
 function sep53Sign(kp, message) {
@@ -74,6 +78,7 @@ function assert(condition, message) {
   if (!condition) throw new Error(`E2E assertion failed: ${message}`);
 }
 
+const TEST_NAV_ORACLE_SECRET = "SBBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEE5BQ";
 const port = await freePort();
 const base = `http://127.0.0.1:${port}`;
 let apiOutput = "";
@@ -84,6 +89,7 @@ const child = spawn(process.execPath, ["dist/main.js"], {
     API_PORT: String(port),
     DATABASE_URL: databaseUrl,
     JWT_SECRET: process.env.JWT_SECRET ?? "e2e-jwt-secret-at-least-16-chars",
+    NAV_ORACLE_SECRET: process.env.NAV_ORACLE_SECRET?.trim() || TEST_NAV_ORACLE_SECRET,
   },
   stdio: ["ignore", "pipe", "pipe"],
 });
@@ -142,6 +148,28 @@ try {
     ttlSec: 300,
     auctionDurationSec: 30,
   };
+  const quote = await postJson(base, "/v1/quotes/benchmark", {
+    owner,
+    assetId: "bAAPL",
+    destChain: "base-sepolia",
+    amountIn7d: "2000000000",
+    maxSlippageBps: 50,
+  });
+  assert(quote.benchmarkPrice7d === "2000000000", "200 USDC quote uses $200/share");
+  assert(quote.expectedOut7d === "9975000", "200 USDC quotes 0.9975 bAAPL after 25 bps fee");
+  assert(quote.expectedOutRaw === "997500000000000000", "18-decimal expected output matches quote");
+  assert(quote.minOutRaw === "992512500000000000", "50 bps minOutRaw is achievable by mock swap");
+  assert(quote.navSnapshot?.signature?.startsWith("0x"), "quote carries signed NAV snapshot");
+  const permissioned = await postRaw(base, "/v1/quotes/benchmark", {
+    owner,
+    assetId: "USDY",
+    destChain: "base-sepolia",
+    amountIn7d: "2000000000",
+    maxSlippageBps: 50,
+  });
+  assert(permissioned.status === 400, "permissioned asset quote is rejected");
+  assert(/Permissioned asset/.test(permissioned.text), "permissioned asset rejection explains M1");
+
   const terms = await postJson(base, "/v1/intents/terms", trade, token);
   assert(terms.requiresHitl === true, "terms require HITL");
   assert(/^0x[0-9a-f]{64}$/.test(terms.intentId), "terms endpoint issued a 32-byte intentId");
@@ -263,6 +291,46 @@ try {
       2,
     ),
   );
+  const smallTrade = { ...trade, amountIn7d: "200000000" };
+  const unissuedIntentId = `0x${"cd".repeat(32)}`;
+  const unissued = await postRaw(
+    base,
+    "/v1/intents",
+    { ...smallTrade, intentId: unissuedIntentId, venue: "mock-rwa", issuer: "backed" },
+    token,
+  );
+  assert(unissued.status === 400, "unissued non-HITL intentId is rejected");
+  assert(/not issued to this owner/.test(unissued.text), "unissued rejection explains issuance");
+
+  const smallTerms = await postJson(base, "/v1/intents/terms", smallTrade, token);
+  assert(smallTerms.requiresHitl === false, "below-threshold terms do not require HITL");
+  const dbIssued = await prisma.issuedIntent.findUnique({
+    where: { intentId: smallTerms.intentId },
+  });
+  assert(dbIssued, "Postgres has the non-HITL issued intent row");
+  assert(dbIssued.used === false, "issued intent starts unconsumed");
+  assert(dbIssued.minOutRaw === smallTerms.minOutRaw, "issued row binds minOutRaw");
+
+  const smallCreated = await postJson(
+    base,
+    "/v1/intents",
+    { ...smallTrade, intentId: smallTerms.intentId, venue: "mock-rwa", issuer: "backed" },
+    token,
+  );
+  assert(smallCreated.intentId === smallTerms.intentId, "non-HITL intent uses issued intentId");
+  const dbIssuedUsed = await prisma.issuedIntent.findUnique({
+    where: { intentId: smallTerms.intentId },
+  });
+  assert(dbIssuedUsed?.used === true, "issued intent row is consumed on creation");
+
+  const reused = await postRaw(
+    base,
+    "/v1/intents",
+    { ...smallTrade, intentId: smallTerms.intentId, venue: "mock-rwa", issuer: "backed" },
+    token,
+  );
+  assert(reused.status === 400, "reusing an issued non-HITL intentId is rejected");
+
   console.log("HITL E2E PASS: one approval-required intent completed against Postgres");
 } catch (err) {
   console.error("HITL E2E FAILED:", err);

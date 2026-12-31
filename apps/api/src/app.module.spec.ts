@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 const require = createRequire(import.meta.url);
 const apiRoot = fileURLToPath(new URL("..", import.meta.url));
+const TEST_NAV_ORACLE_SECRET = "SBBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEE5BQ";
 
 function newestMtimeMs(dir: string): number {
   let newest = 0;
@@ -78,6 +79,7 @@ describe("AppModule smoke boot (compiled CJS, real DI)", () => {
         ...process.env,
         API_PORT: String(port),
         JWT_SECRET: process.env.JWT_SECRET ?? "smoke-test-secret-at-least-16-chars",
+        NAV_ORACLE_SECRET: process.env.NAV_ORACLE_SECRET ?? TEST_NAV_ORACLE_SECRET,
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -94,4 +96,34 @@ describe("AppModule smoke boot (compiled CJS, real DI)", () => {
   it("boots the real AppModule and serves /v1/health", () => {
     expect(health.ok).toBe(true);
   });
+
+  it("fails to start when NAV_ORACLE_SECRET is missing", async () => {
+    const missingPort = await freePort();
+    const result = await new Promise<{ code: number | null; stderr: string }>((resolve) => {
+      const missing = spawn(process.execPath, ["dist/main.js"], {
+        cwd: apiRoot,
+        env: {
+          ...process.env,
+          API_PORT: String(missingPort),
+          JWT_SECRET: process.env.JWT_SECRET ?? "smoke-test-secret-at-least-16-chars",
+          NAV_ORACLE_SECRET: "",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let missingStderr = "";
+      missing.stderr?.on("data", (chunk) => {
+        missingStderr += String(chunk);
+      });
+      const timer = setTimeout(() => {
+        missing.kill("SIGKILL");
+        resolve({ code: null, stderr: missingStderr });
+      }, 10_000);
+      missing.on("close", (code) => {
+        clearTimeout(timer);
+        resolve({ code, stderr: missingStderr });
+      });
+    });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("NAV_ORACLE_SECRET is required");
+  }, 20_000);
 });

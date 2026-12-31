@@ -1,8 +1,9 @@
 #![no_std]
 
 use arbiter_common::{
-    extend_instance_ttl, extend_persistent_ttl, extend_temp_ttl, ArbiterError, ComplianceMode,
-    HitlRecord, IntentSummary, NavSnapshot, PolicyCheckResult,
+    encode_signed_nav_payload, extend_instance_ttl, extend_persistent_ttl, extend_temp_ttl,
+    ArbiterError, ComplianceMode, HitlRecord, IntentSummary, PolicyCheckResult,
+    SignedNavSnapshot,
 };
 use soroban_sdk::{contract, contractevent, contractimpl, contracttype, Address, BytesN, Env, String, Vec};
 
@@ -38,6 +39,7 @@ pub struct DailyVolume {
 pub enum PolicyDataKey {
     Admin,
     Coordinator,
+    OraclePublicKey,
     Policy(Address),
     Exposure(Address, String),
     DailyVol(Address),
@@ -63,6 +65,8 @@ pub struct HitlApprovedEvent {
     #[topic]
     pub intent_id: BytesN<32>,
 }
+
+const MAX_ORACLE_AGE_SEC: u64 = 300;
 
 #[contract]
 pub struct PolicyPassportContract;
@@ -118,6 +122,25 @@ impl PolicyPassportContract {
             .set(&PolicyDataKey::Coordinator, &coordinator);
         extend_instance_ttl(&env);
         Ok(())
+    }
+
+    /// Admin configures the raw Ed25519 public key trusted for signed NAV snapshots.
+    pub fn set_oracle_public_key(env: Env, oracle_public_key: BytesN<32>) -> Result<(), ArbiterError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&PolicyDataKey::Admin)
+            .ok_or(ArbiterError::NotInitialized)?;
+        admin.require_auth();
+        env.storage()
+            .instance()
+            .set(&PolicyDataKey::OraclePublicKey, &oracle_public_key);
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    pub fn get_oracle_public_key(env: Env) -> Option<BytesN<32>> {
+        env.storage().instance().get(&PolicyDataKey::OraclePublicKey)
     }
 
     /// Create or update a user's reusable Policy & Risk Passport.
@@ -253,7 +276,7 @@ impl PolicyPassportContract {
         caller: Address,
         intent_id: BytesN<32>,
         summary: IntentSummary,
-        nav: NavSnapshot,
+        nav: SignedNavSnapshot,
     ) -> PolicyCheckResult {
         let policy_key = PolicyDataKey::Policy(owner.clone());
         let Some(policy) = env.storage().persistent().get::<_, PolicyConfig>(&policy_key) else {
@@ -263,6 +286,39 @@ impl PolicyPassportContract {
                 error_code: ArbiterError::Unauthorized as u32,
             };
         };
+
+        let Some(oracle_public_key) = env
+            .storage()
+            .instance()
+            .get::<_, BytesN<32>>(&PolicyDataKey::OraclePublicKey)
+        else {
+            return PolicyCheckResult {
+                allowed: false,
+                requires_hitl: false,
+                error_code: ArbiterError::OracleNotConfigured as u32,
+            };
+        };
+        if nav.asset_id != summary.asset_id {
+            return PolicyCheckResult {
+                allowed: false,
+                requires_hitl: false,
+                error_code: ArbiterError::OracleAssetMismatch as u32,
+            };
+        }
+        let payload = match encode_signed_nav_payload(&env, &nav) {
+            Ok(payload) => payload,
+            Err(error) => {
+                return PolicyCheckResult {
+                    allowed: false,
+                    requires_hitl: false,
+                    error_code: error as u32,
+                };
+            }
+        };
+        // Soroban's ed25519_verify traps on an invalid signature, so forged or altered
+        // snapshots fail the whole invocation (use try_* in tests).
+        env.crypto()
+            .ed25519_verify(&oracle_public_key, &payload, &nav.signature);
 
         if policy.paused {
             return PolicyCheckResult {
@@ -337,8 +393,15 @@ impl PolicyPassportContract {
         }
 
         let now = env.ledger().timestamp();
-        if policy.max_oracle_age_sec > 0
-            && now.saturating_sub(nav.observed_at_sec) > policy.max_oracle_age_sec
+        let effective_max_age = if policy.max_oracle_age_sec == 0
+            || policy.max_oracle_age_sec > MAX_ORACLE_AGE_SEC
+        {
+            MAX_ORACLE_AGE_SEC
+        } else {
+            policy.max_oracle_age_sec
+        };
+        if nav.observed_at_sec > now
+            || now.saturating_sub(nav.observed_at_sec) > effective_max_age
         {
             return PolicyCheckResult {
                 allowed: false,
@@ -355,8 +418,8 @@ impl PolicyPassportContract {
             };
         }
 
-        // Phase 4 compliance hook (Permissioned RWAs: AUTH_REQUIRED / SEP-8)
-        if policy.compliance_mode == ComplianceMode::Permissioned && !summary.compliance_approved {
+        // Permissioned RWAs (SEP-8 / AUTH_REQUIRED) are out of scope for M1.
+        if policy.compliance_mode == ComplianceMode::Permissioned {
             return PolicyCheckResult {
                 allowed: false,
                 requires_hitl: false,
@@ -513,7 +576,14 @@ impl PolicyPassportContract {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::{testutils::Address as _, vec};
+    use arbiter_common::encode_signed_nav_payload;
+    use ed25519_dalek::{Signer, SigningKey};
+    use soroban_sdk::{
+        testutils::{Address as _, Ledger as _},
+        vec,
+    };
+
+    extern crate std;
 
     fn b32(env: &Env, byte: u8) -> BytesN<32> {
         let mut arr = [0u8; 32];
@@ -521,10 +591,43 @@ mod tests {
         BytesN::from_array(env, &arr)
     }
 
+    fn test_signing_key() -> SigningKey {
+        SigningKey::from_bytes(&[0x42u8; 32])
+    }
+
+    fn test_oracle_public_key(env: &Env) -> BytesN<32> {
+        BytesN::from_array(env, &test_signing_key().verifying_key().to_bytes())
+    }
+
+    fn signed_nav(
+        env: &Env,
+        asset_id: &str,
+        reference_price_7d: i128,
+        spot_price_7d: i128,
+        peg_drift_bps: u32,
+        observed_at_sec: u64,
+    ) -> SignedNavSnapshot {
+        let mut nav = SignedNavSnapshot {
+            asset_id: String::from_str(env, asset_id),
+            reference_price_7d,
+            spot_price_7d,
+            peg_drift_bps,
+            observed_at_sec,
+            signature: BytesN::from_array(env, &[0u8; 64]),
+        };
+        let payload = encode_signed_nav_payload(env, &nav).unwrap();
+        let mut bytes = std::vec![0u8; payload.len() as usize];
+        payload.copy_into_slice(&mut bytes);
+        let signature = test_signing_key().sign(&bytes).to_bytes();
+        nav.signature = BytesN::from_array(env, &signature);
+        nav
+    }
+
     #[test]
     fn test_policy_guardrails_hitl_and_compliance() {
         let env = Env::default();
         env.mock_all_auths();
+        env.ledger().set_timestamp(10_000);
 
         let id = env.register(PolicyPassportContract, ());
         let client = PolicyPassportContractClient::new(&env, &id);
@@ -535,6 +638,7 @@ mod tests {
         let bot = Address::generate(&env);
 
         client.init(&admin, &coordinator);
+        client.set_oracle_public_key(&test_oracle_public_key(&env));
         client.set_policy(
             &owner,
             &PolicyConfig {
@@ -567,16 +671,17 @@ mod tests {
             amount_in_7d: 3_000_000_000,
             min_out_raw: 1_000_000,
             max_slippage_bps: 50,
-            compliance_approved: false,
             terms_hash: terms_hash.clone(),
         };
-        let nav = NavSnapshot {
-            asset_id: String::from_str(&env, "bAAPL"),
-            reference_price_7d: 200_000_000,
-            spot_price_7d: 200_400_000,
-            peg_drift_bps: 20,
-            observed_at_sec: env.ledger().timestamp(),
-        };
+        let now = env.ledger().timestamp();
+        let nav = signed_nav(
+            &env,
+            "bAAPL",
+            2_000_000_000,
+            2_004_000_000,
+            20,
+            now,
+        );
 
         let summary_unapproved = IntentSummary {
             dest_recipient: b32(&env, 0x99),
@@ -612,16 +717,101 @@ mod tests {
         assert!(!r_consumed.allowed);
         assert_eq!(r_consumed.error_code, ArbiterError::HitlNotApproved as u32);
 
-        // Peg drift circuit breaker triggers
-        let bad_nav = NavSnapshot {
-            peg_drift_bps: 90,
-            ..nav.clone()
-        };
+        // Peg drift circuit breaker triggers from the signed snapshot
+        let bad_nav = signed_nav(
+            &env,
+            "bAAPL",
+            2_000_000_000,
+            2_018_000_000,
+            90,
+            now,
+        );
         let r_drift = client.validate_intent(&owner, &bot, &intent_id, &summary, &bad_nav);
         assert!(!r_drift.allowed);
         assert_eq!(r_drift.error_code, ArbiterError::PegDriftExceeded as u32);
 
-        // Permissioned mode blocks without compliance approval
+        // Stale signed snapshot is rejected
+        let stale_nav = signed_nav(
+            &env,
+            "bAAPL",
+            2_000_000_000,
+            2_004_000_000,
+            20,
+            now - 301,
+        );
+        let r_stale = client.validate_intent(&owner, &bot, &intent_id, &summary, &stale_nav);
+        assert!(!r_stale.allowed);
+        assert_eq!(r_stale.error_code, ArbiterError::StaleOracleSnapshot as u32);
+
+        let future_nav = signed_nav(
+            &env,
+            "bAAPL",
+            2_000_000_000,
+            2_004_000_000,
+            20,
+            now + 1,
+        );
+        let r_future = client.validate_intent(&owner, &bot, &intent_id, &summary, &future_nav);
+        assert!(!r_future.allowed);
+        assert_eq!(r_future.error_code, ArbiterError::StaleOracleSnapshot as u32);
+
+        let mut p_age = client.get_policy(&owner).unwrap();
+        p_age.max_oracle_age_sec = 0;
+        client.set_policy(&owner, &p_age);
+        let r_disabled = client.validate_intent(&owner, &bot, &intent_id, &summary, &stale_nav);
+        assert!(!r_disabled.allowed);
+        assert_eq!(r_disabled.error_code, ArbiterError::StaleOracleSnapshot as u32);
+
+        p_age.max_oracle_age_sec = 100;
+        client.set_policy(&owner, &p_age);
+        let tightened_nav = signed_nav(
+            &env,
+            "bAAPL",
+            2_000_000_000,
+            2_004_000_000,
+            20,
+            now - 101,
+        );
+        let r_tightened = client.validate_intent(&owner, &bot, &intent_id, &summary, &tightened_nav);
+        assert!(!r_tightened.allowed);
+        assert_eq!(r_tightened.error_code, ArbiterError::StaleOracleSnapshot as u32);
+
+        p_age.max_oracle_age_sec = 600;
+        client.set_policy(&owner, &p_age);
+        let r_loosened = client.validate_intent(&owner, &bot, &intent_id, &summary, &stale_nav);
+        assert!(!r_loosened.allowed);
+        assert_eq!(r_loosened.error_code, ArbiterError::StaleOracleSnapshot as u32);
+        p_age.max_oracle_age_sec = 300;
+        client.set_policy(&owner, &p_age);
+
+        // Asset mismatch is rejected even with a valid signature for another asset
+        let other_asset_nav = signed_nav(
+            &env,
+            "bCSPX",
+            5_800_000_000,
+            5_811_600_000,
+            20,
+            now,
+        );
+        let r_mismatch = client.validate_intent(&owner, &bot, &intent_id, &summary, &other_asset_nav);
+        assert!(!r_mismatch.allowed);
+        assert_eq!(r_mismatch.error_code, ArbiterError::OracleAssetMismatch as u32);
+
+        // Caller-altered price without re-signing fails signature verification
+        let mut altered_nav = nav.clone();
+        altered_nav.reference_price_7d = 1_000_000_000;
+        assert!(client
+            .try_validate_intent(&owner, &bot, &intent_id, &summary, &altered_nav)
+            .is_err());
+
+        // Forged signature fails verification
+        let mut forged_nav = nav.clone();
+        forged_nav.signature = BytesN::from_array(&env, &[0u8; 64]);
+        assert!(client
+            .try_validate_intent(&owner, &bot, &intent_id, &summary, &forged_nav)
+            .is_err());
+
+        // Permissioned mode is rejected in M1 regardless of caller flags
         let mut p = client.get_policy(&owner).unwrap();
         p.compliance_mode = ComplianceMode::Permissioned;
         client.set_policy(&owner, &p);

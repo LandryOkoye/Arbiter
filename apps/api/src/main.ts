@@ -6,6 +6,7 @@ import { DocumentBuilder, SwaggerModule } from "@nestjs/swagger";
 import { config as loadEnv } from "dotenv";
 import { resolve } from "node:path";
 import { AppModule } from "./app.module";
+import { assertNavOracleConfigured } from "./oracle/nav-oracle";
 
 // Load workspace root .env when started from apps/api or repo root.
 loadEnv({ path: resolve(process.cwd(), ".env") });
@@ -18,6 +19,12 @@ loadEnv({ path: resolve(process.cwd(), "../../.env") });
 
 async function bootstrap() {
   const logger = new Logger("Bootstrap");
+  try {
+    assertNavOracleConfigured();
+  } catch (error) {
+    logger.error(error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  }
   const app = await NestFactory.create(AppModule);
 
   app.enableCors({
