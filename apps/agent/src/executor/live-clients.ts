@@ -311,15 +311,38 @@ export class LiveSorobanExecutor {
   }
 
   /**
+   * Ensures the CCTP TokenMessengerMinter has sufficient USDC SAC allowance before `deposit_for_burn`.
+   */
+  async ensureCctpAllowance(amount7d: bigint): Promise<string | null> {
+    const owner = Address.fromString(this.signer.publicKey()).toScVal();
+    const spender = Address.fromString(this.cfg.cctpTokenMessengerId).toScVal();
+    const retval = await this.simulate(this.cfg.usdcSacId, "allowance", [owner, spender]);
+    const current = retval ? BigInt(String(scValToNative(retval))) : 0n;
+    if (current >= amount7d) {
+      return null;
+    }
+
+    const latest = await this.server.getLatestLedger();
+    const expirationLedger = latest.sequence + 1000;
+    return this.invoke(this.cfg.usdcSacId, "approve", [
+      owner,
+      spender,
+      nativeToScVal(amount7d, { type: "i128" }),
+      nativeToScVal(expirationLedger, { type: "u32" }),
+    ]);
+  }
+
+  /**
    * Matches live Circle CCTP V2 Stellar Testnet `TokenMessengerMinter::deposit_for_burn`.
    */
-  depositForBurnCctp(params: {
+  async depositForBurnCctp(params: {
     amount7d: bigint;
     destinationDomain: number; // Base Sepolia = 6
     mintRecipientEvm: string;
     maxFee7d?: bigint;
     minFinalityThreshold?: number;
   }) {
+    await this.ensureCctpAllowance(params.amount7d);
     const recipientBytes32 = evmAddressToBytes32(params.mintRecipientEvm);
     const zeroBytes32 = Buffer.alloc(32, 0);
     return this.invoke(this.cfg.cctpTokenMessengerId, "deposit_for_burn", [
@@ -475,7 +498,7 @@ export class LiveBaseSepoliaExecutor {
     let dustRaw: string | null = null;
 
     for (const log of receipt.logs) {
-      if (!fillProofHash) {
+      if (!realizedOutRaw) {
         try {
           const ev = decodeEventLog({
             abi: ArbiterDestRouterAbi,

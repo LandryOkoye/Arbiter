@@ -11,8 +11,8 @@ import {ParityGuard} from "../src/libraries/ParityGuard.sol";
 /// @notice Deploy Arbiter EVM M1 contracts to Base Sepolia.
 /// Defaults match verified Axelar GMP Base Sepolia testnet addresses.
 contract DeployBaseSepolia is Script {
-    address constant DEFAULT_AXELAR_GATEWAY = 0x5A4fA5187BddD93097dE4F6062a2E96C82Ea2d61;
-    address constant DEFAULT_AXELAR_GAS_SERVICE = 0xeE1d04E4F9F9AdEB7be7d6996f4A726773460A87;
+    address constant DEFAULT_AXELAR_GATEWAY = 0xe432150cce91c13a887f7D836923d5597adD8E31;
+    address constant DEFAULT_AXELAR_GAS_SERVICE = 0xbE406F0189A0B4cf3A05C286473D23791Dd44Cc6;
 
     function run() external {
         uint256 pk = vm.envUint("AGENT_EVM_PRIVATE_KEY");

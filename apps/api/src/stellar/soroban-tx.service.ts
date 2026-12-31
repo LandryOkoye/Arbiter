@@ -307,12 +307,23 @@ export class SorobanTxService {
     approvedVenues: string[];
     approvedIssuers: string[];
     approvedChains: string[];
+    approvedRecipients?: string[];
     complianceMode: "PERMISSIONLESS" | "PERMISSIONED";
     paused: boolean;
   }) {
     const contractId = process.env.SOROBAN_POLICY_PASSPORT_ID ?? "";
     const strVec = (items: string[]) =>
       xdr.ScVal.scvVec(items.map((s) => nativeToScVal(s, { type: "string" })));
+    const recipientVec = (items: string[]) =>
+      xdr.ScVal.scvVec(
+        items.map((addr) => {
+          const clean = addr.trim().replace(/^0x/i, "");
+          if (/^[0-9a-fA-F]{40}$/.test(clean)) {
+            return xdr.ScVal.scvBytes(Buffer.from(clean.padStart(64, "0"), "hex"));
+          }
+          return xdr.ScVal.scvBytes(hexToFixedBytes(addr, 32, "approvedRecipients[]"));
+        }),
+      );
     const entry = (k: string, val: xdr.ScVal) =>
       new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol(k), val });
 
@@ -320,6 +331,7 @@ export class SorobanTxService {
     const configVal = xdr.ScVal.scvMap([
       entry("approved_chains", strVec(params.approvedChains)),
       entry("approved_issuers", strVec(params.approvedIssuers)),
+      entry("approved_recipients", recipientVec(params.approvedRecipients ?? [])),
       entry("approved_venues", strVec(params.approvedVenues)),
       entry("compliance_mode", complianceVal),
       entry("daily_volume_cap_7d", nativeToScVal(BigInt(params.dailyVolumeCap7d), { type: "i128" })),

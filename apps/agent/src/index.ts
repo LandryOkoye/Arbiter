@@ -52,7 +52,8 @@ if (isDirectEntry) {
           messageTransmitterV2,
           destRouter: process.env.EVM_ARB_DEST_ROUTER_ADDRESS as Hex | undefined,
           usdcAddress: process.env.BASE_SEPOLIA_USDC_ADDRESS as Hex | undefined,
-          venueAdapter: process.env.EVM_MOCK_RWA_ADDRESS as Hex | undefined,
+          venueAdapter: (process.env.EVM_MOCK_SWAP_ADAPTER_ADDRESS ??
+            process.env.EVM_MOCK_RWA_ADDRESS) as Hex | undefined,
           nativeGasValueWei: nativeGasRaw ? BigInt(nativeGasRaw) : 0n,
         })
       : undefined;
