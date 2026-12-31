@@ -66,4 +66,13 @@ export enum ArbiterErrorCode {
   InvalidProof = 1018,
   StaleOracleSnapshot = 1019,
   ChainNotSupported = 1020,
+  AlreadyInitialized = 1021,
+  NotInitialized = 1022,
+  InvalidAmount = 1023,
+  AuctionStillOpen = 1024,
+  AuctionClosed = 1025,
+  BenchmarkNotBeaten = 1026,
+  DuplicateIntent = 1027,
+  TokenNotRegistered = 1028,
+  SolverFillerNotAllowed = 1029,
 }

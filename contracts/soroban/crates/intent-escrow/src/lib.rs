@@ -109,6 +109,27 @@ pub trait MessagingInterface {
 }
 
 #[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssetChainKey {
+    pub asset_id: String,
+    pub dest_chain: String,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TokenRegistration {
+    pub token: BytesN<32>,
+    pub decimals: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SolverFillerKey {
+    pub solver: String,
+    pub filler: BytesN<32>,
+}
+
+#[contracttype]
 #[derive(Clone)]
 pub struct IntentState {
     pub intent_id: BytesN<32>,
@@ -118,6 +139,8 @@ pub struct IntentState {
     pub dest_recipient: BytesN<32>,
     pub expected_filler: BytesN<32>,
     pub asset_id: String,
+    pub dest_token: BytesN<32>,
+    pub dest_token_decimals: u32,
     pub amount_in_7d: i128,
     pub benchmark_price_7d: i128,
     pub min_out_raw: i128,
@@ -174,7 +197,8 @@ pub enum EscrowDataKey {
     Operator,
     Deps,
     Parity,
-    TokenDecimals(BytesN<32>),
+    TokenRegistry(AssetChainKey),
+    SolverFillerAllowlist(SolverFillerKey),
     RefundGrace,
     Intent(BytesN<32>),
 }
@@ -339,8 +363,10 @@ impl IntentEscrowContract {
             .ok_or(ArbiterError::NotInitialized)
     }
 
-    pub fn set_token_decimals(
+    pub fn set_token_registration(
         env: Env,
+        asset_id: String,
+        dest_chain: String,
         token: BytesN<32>,
         decimals: u32,
     ) -> Result<(), ArbiterError> {
@@ -350,20 +376,71 @@ impl IntentEscrowContract {
             .get(&EscrowDataKey::Admin)
             .ok_or(ArbiterError::NotInitialized)?;
         admin.require_auth();
-        if !is_canonical_evm_address_bytes32(&token) || decimals > 18 {
+        if asset_id.len() == 0
+            || dest_chain.len() == 0
+            || !is_canonical_evm_address_bytes32(&token)
+            || decimals > 18
+        {
             return Err(ArbiterError::InvalidAmount);
         }
-        let key = EscrowDataKey::TokenDecimals(token);
-        env.storage().persistent().set(&key, &decimals);
+        let key = EscrowDataKey::TokenRegistry(AssetChainKey {
+            asset_id,
+            dest_chain,
+        });
+        let registration = TokenRegistration { token, decimals };
+        env.storage().persistent().set(&key, &registration);
         extend_persistent_ttl(&env, &key);
         extend_instance_ttl(&env);
         Ok(())
     }
 
-    pub fn get_token_decimals(env: Env, token: BytesN<32>) -> Option<u32> {
+    pub fn get_token_registration(
+        env: Env,
+        asset_id: String,
+        dest_chain: String,
+    ) -> Option<TokenRegistration> {
         env.storage()
             .persistent()
-            .get(&EscrowDataKey::TokenDecimals(token))
+            .get(&EscrowDataKey::TokenRegistry(AssetChainKey {
+                asset_id,
+                dest_chain,
+            }))
+    }
+
+    pub fn set_solver_filler_allowlist(
+        env: Env,
+        solver: String,
+        filler: BytesN<32>,
+        allowed: bool,
+    ) -> Result<(), ArbiterError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&EscrowDataKey::Admin)
+            .ok_or(ArbiterError::NotInitialized)?;
+        admin.require_auth();
+        if solver.len() == 0 || !is_canonical_evm_address_bytes32(&filler) {
+            return Err(ArbiterError::InvalidProof);
+        }
+        let key = EscrowDataKey::SolverFillerAllowlist(SolverFillerKey { solver, filler });
+        if allowed {
+            env.storage().persistent().set(&key, &true);
+            extend_persistent_ttl(&env, &key);
+        } else {
+            env.storage().persistent().remove(&key);
+        }
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    pub fn is_solver_filler_allowed(env: Env, solver: String, filler: BytesN<32>) -> bool {
+        env.storage()
+            .persistent()
+            .get(&EscrowDataKey::SolverFillerAllowlist(SolverFillerKey {
+                solver,
+                filler,
+            }))
+            .unwrap_or(false)
     }
 
     /// Step 1: Validate Policy & Risk Passport (incl. HITL), unwind idle yield if needed, lock USDC.
@@ -393,6 +470,15 @@ impl IntentEscrowContract {
         if env.storage().persistent().has(&key) {
             return Err(ArbiterError::DuplicateIntent);
         }
+
+        let registration: TokenRegistration = env
+            .storage()
+            .persistent()
+            .get(&EscrowDataKey::TokenRegistry(AssetChainKey {
+                asset_id: params.asset_id.clone(),
+                dest_chain: params.dest_chain.clone(),
+            }))
+            .ok_or(ArbiterError::TokenNotRegistered)?;
 
         let d = deps(&env)?;
         let policy = PolicyClient::new(&env, &d.policy);
@@ -450,6 +536,8 @@ impl IntentEscrowContract {
             dest_recipient: params.dest_recipient,
             expected_filler: BytesN::from_array(&env, &[0u8; 32]),
             asset_id: params.asset_id.clone(),
+            dest_token: registration.token,
+            dest_token_decimals: registration.decimals,
             amount_in_7d: params.amount_in_7d,
             benchmark_price_7d: params.benchmark_price_7d,
             min_out_raw: params.min_out_raw,
@@ -569,6 +657,17 @@ impl IntentEscrowContract {
         if !is_canonical_evm_address_bytes32(&expected_filler) {
             return Err(ArbiterError::InvalidProof);
         }
+        let allowlisted: bool = env
+            .storage()
+            .persistent()
+            .get(&EscrowDataKey::SolverFillerAllowlist(SolverFillerKey {
+                solver: solver_label.clone(),
+                filler: expected_filler.clone(),
+            }))
+            .unwrap_or(false);
+        if !allowlisted {
+            return Err(ArbiterError::SolverFillerNotAllowed);
+        }
 
         st.state = SagaState::LegDispatched;
         st.gear = ExecutionGear::SolverAuction;
@@ -671,6 +770,9 @@ impl IntentEscrowContract {
         if proof.chain != st.dest_chain {
             return Err(ArbiterError::InvalidProof);
         }
+        if proof.token != st.dest_token {
+            return Err(ArbiterError::InvalidProof);
+        }
         if proof.recipient != st.dest_recipient || proof.filler != st.expected_filler {
             return Err(ArbiterError::InvalidProof);
         }
@@ -692,12 +794,8 @@ impl IntentEscrowContract {
             return Err(ArbiterError::SlippageExceeded);
         }
 
-        let decimals: u32 = env
-            .storage()
-            .persistent()
-            .get(&EscrowDataKey::TokenDecimals(proof.token.clone()))
-            .ok_or(ArbiterError::InvalidAmount)?;
-        let normalized = normalize_decimals(proof.amount_out_raw, decimals, 7)?;
+        let normalized =
+            normalize_decimals(proof.amount_out_raw, st.dest_token_decimals, 7)?;
 
         let payload_hash: BytesN<32> = env.crypto().keccak256(&payload).into();
         let verified = MessagingClient::new(&env, &d.messaging)
@@ -935,7 +1033,17 @@ mod tests {
             },
             &parity,
         );
-        escrow.set_token_decimals(&b32(&env, 0x22), &6);
+        escrow.set_token_registration(
+            &String::from_str(&env, "bAAPL"),
+            &String::from_str(&env, "base-sepolia"),
+            &b32(&env, 0x22),
+            &6,
+        );
+        escrow.set_solver_filler_allowlist(
+            &String::from_str(&env, "solver-alpha"),
+            &b32(&env, 0x44),
+            &true,
+        );
 
         // Extend lifetime via Box::leak strictly for unit test fixture ergonomics
         let env_ref = Box::leak(Box::new(env));
@@ -1553,5 +1661,211 @@ mod tests {
         f.env.ledger().set_timestamp(10_301);
         assert!(f.escrow.try_dispatch_direct_route(&id2).is_err());
         assert_eq!(f.escrow.get_intent(&id2).unwrap().state, SagaState::AuctionOpen);
+    }
+
+    #[test]
+    fn test_create_intent_rejects_unregistered_asset_and_dest_chain() {
+        let f = setup();
+        let registered = f
+            .escrow
+            .get_token_registration(
+                &String::from_str(&f.env, "bAAPL"),
+                &String::from_str(&f.env, "base-sepolia"),
+            )
+            .unwrap();
+        assert_eq!(registered.token, b32(&f.env, 0x22));
+        assert_eq!(registered.decimals, 6);
+        assert!(f
+            .escrow
+            .get_token_registration(
+                &String::from_str(&f.env, "bCSPX"),
+                &String::from_str(&f.env, "base-sepolia"),
+            )
+            .is_none());
+
+        let mut unregistered_asset = make_params(&f.env, &f.owner, 40, 1_000_000_000);
+        unregistered_asset.asset_id = String::from_str(&f.env, "bCSPX");
+        assert!(f.escrow.try_create_intent(&unregistered_asset).is_err());
+        assert!(f
+            .escrow
+            .get_intent(&unregistered_asset.intent_id)
+            .is_none());
+
+        let mut policy_cfg = f.policy.get_policy(&f.owner).unwrap();
+        policy_cfg.approved_chains = vec![
+            &f.env,
+            String::from_str(&f.env, "base-sepolia"),
+            String::from_str(&f.env, "ethereum-sepolia"),
+        ];
+        f.policy.set_policy(&f.owner, &policy_cfg);
+
+        let mut unregistered_chain = make_params(&f.env, &f.owner, 41, 1_000_000_000);
+        unregistered_chain.dest_chain = String::from_str(&f.env, "ethereum-sepolia");
+        assert!(f.escrow.try_create_intent(&unregistered_chain).is_err());
+        assert!(f
+            .escrow
+            .get_intent(&unregistered_chain.intent_id)
+            .is_none());
+    }
+
+    #[test]
+    fn test_settle_rejects_registered_but_wrong_token() {
+        let (f, id) = dispatched_gear_a(42);
+        f.escrow.set_token_registration(
+            &String::from_str(&f.env, "bCSPX"),
+            &String::from_str(&f.env, "base-sepolia"),
+            &b32(&f.env, 0x66),
+            &18,
+        );
+
+        let mut wrong = valid_gear_a_proof(&f.env, &id);
+        wrong.token = b32(&f.env, 0x66);
+        let payload = encode_fill_proof(&f.env, &wrong).unwrap();
+        assert!(f.escrow.try_settle_intent(&payload).is_err());
+        assert_eq!(
+            f.escrow.get_intent(&id).unwrap().state,
+            SagaState::LegDispatched
+        );
+
+        let valid = valid_gear_a_proof(&f.env, &id);
+        let payload = encode_fill_proof(&f.env, &valid).unwrap();
+        f.escrow.settle_intent(&payload);
+        assert_eq!(f.escrow.get_intent(&id).unwrap().state, SagaState::Settled);
+    }
+
+    #[test]
+    fn test_registry_change_after_creation_does_not_affect_existing_intent() {
+        let f = setup();
+        let params1 = make_params(&f.env, &f.owner, 43, 1_000_000_000);
+        let id1 = params1.intent_id.clone();
+        f.escrow.create_intent(&params1);
+        let before = f.escrow.get_intent(&id1).unwrap();
+        assert_eq!(before.dest_token, b32(&f.env, 0x22));
+        assert_eq!(before.dest_token_decimals, 6);
+
+        f.escrow.set_token_registration(
+            &String::from_str(&f.env, "bAAPL"),
+            &String::from_str(&f.env, "base-sepolia"),
+            &b32(&f.env, 0x66),
+            &18,
+        );
+
+        let unchanged = f.escrow.get_intent(&id1).unwrap();
+        assert_eq!(unchanged.dest_token, b32(&f.env, 0x22));
+        assert_eq!(unchanged.dest_token_decimals, 6);
+
+        let params2 = make_params(&f.env, &f.owner, 44, 1_000_000_000);
+        let id2 = params2.intent_id.clone();
+        f.escrow.create_intent(&params2);
+        let after = f.escrow.get_intent(&id2).unwrap();
+        assert_eq!(after.dest_token, b32(&f.env, 0x66));
+        assert_eq!(after.dest_token_decimals, 18);
+
+        f.escrow.open_auction(&id1);
+        f.escrow.select_solver_and_dispatch(
+            &id1,
+            &f.solver,
+            &String::from_str(&f.env, "solver-alpha"),
+            &1_050_000,
+            &b32(&f.env, 0x44),
+        );
+        let mut old_proof = valid_gear_a_proof(&f.env, &id1);
+        old_proof.amount_in_6d = 100_000_000;
+        let old_payload = encode_fill_proof(&f.env, &old_proof).unwrap();
+        f.escrow.settle_intent(&old_payload);
+        assert_eq!(f.ledger.get_record(&id1).unwrap().realized_out_7d, 10_500_000);
+
+        f.escrow.open_auction(&id2);
+        f.escrow.select_solver_and_dispatch(
+            &id2,
+            &f.solver,
+            &String::from_str(&f.env, "solver-alpha"),
+            &1_050_000,
+            &b32(&f.env, 0x44),
+        );
+
+        let mut wrong_token = valid_gear_a_proof(&f.env, &id2);
+        wrong_token.amount_in_6d = 100_000_000;
+        wrong_token.amount_out_raw = 1_050_000;
+        let wrong_payload = encode_fill_proof(&f.env, &wrong_token).unwrap();
+        assert!(f.escrow.try_settle_intent(&wrong_payload).is_err());
+        assert_eq!(
+            f.escrow.get_intent(&id2).unwrap().state,
+            SagaState::LegDispatched
+        );
+
+        let mut new_proof = wrong_token;
+        new_proof.token = b32(&f.env, 0x66);
+        new_proof.amount_out_raw = 1_050_000_000_000_000_000;
+        let new_payload = encode_fill_proof(&f.env, &new_proof).unwrap();
+        f.escrow.settle_intent(&new_payload);
+        let rec = f.ledger.get_record(&id2).unwrap();
+        assert_eq!(rec.state, SagaState::Settled);
+        assert_eq!(rec.realized_out_7d, 10_500_000);
+        assert_eq!(rec.dust_7d, 0);
+    }
+
+    #[test]
+    fn test_select_solver_rejects_unlisted_filler() {
+        let f = setup();
+        let params = make_params(&f.env, &f.owner, 45, 1_000_000_000);
+        let id = params.intent_id.clone();
+        f.escrow.create_intent(&params);
+        f.escrow.open_auction(&id);
+
+        assert!(f
+            .escrow
+            .try_select_solver_and_dispatch(
+                &id,
+                &f.solver,
+                &String::from_str(&f.env, "solver-alpha"),
+                &1_050_000,
+                &b32(&f.env, 0x56),
+            )
+            .is_err());
+        assert!(f
+            .escrow
+            .try_select_solver_and_dispatch(
+                &id,
+                &f.solver,
+                &String::from_str(&f.env, "solver-beta"),
+                &1_050_000,
+                &b32(&f.env, 0x44),
+            )
+            .is_err());
+        assert_eq!(
+            f.escrow.get_intent(&id).unwrap().state,
+            SagaState::AuctionOpen
+        );
+    }
+
+    #[test]
+    fn test_removing_filler_after_dispatch_does_not_block_settlement() {
+        let (f, id) = dispatched_gear_a(46);
+        let solver = String::from_str(&f.env, "solver-alpha");
+        let filler = b32(&f.env, 0x44);
+        f.escrow
+            .set_solver_filler_allowlist(&solver, &filler, &false);
+        assert!(!f.escrow.is_solver_filler_allowed(&solver, &filler));
+
+        let proof = valid_gear_a_proof(&f.env, &id);
+        let payload = encode_fill_proof(&f.env, &proof).unwrap();
+        f.escrow.settle_intent(&payload);
+        assert_eq!(f.escrow.get_intent(&id).unwrap().state, SagaState::Settled);
+
+        let params = make_params(&f.env, &f.owner, 47, 1_000_000_000);
+        let new_id = params.intent_id.clone();
+        f.escrow.create_intent(&params);
+        f.escrow.open_auction(&new_id);
+        assert!(f
+            .escrow
+            .try_select_solver_and_dispatch(
+                &new_id,
+                &f.solver,
+                &solver,
+                &1_050_000,
+                &filler,
+            )
+            .is_err());
     }
 }

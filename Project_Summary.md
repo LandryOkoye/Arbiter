@@ -119,7 +119,10 @@ Because cross-chain execution is asynchronous (30 seconds to several minutes), n
 INTENT_CREATED → AUCTION_OPEN → LEG_DISPATCHED → SETTLED
 Failure / Timeout Branch: INTENT_CREATED/AUCTION_OPEN -> TIMED_OUT -> REFUNDED after fill_deadline with no grace; LEG_DISPATCHED -> TIMED_OUT -> REFUNDED after refund_deadline (fill_deadline + refund_grace). Refund grace is admin-configured (bounded to 15 minutes–7 days, testnet default 6 hours) and stored per intent so config changes do not alter open intents. Skipping destination swaps close to the deadline and an in-flight amount cap are not built yet.
 
-Phase 3 requirement: Confirming create_intent must overwrite the API's provisional DB fill/refund deadlines from on-chain get_intent (the source of truth), and routers must receive the on-chain fill_deadline_sec as deadlineSec.
+Phase 3 requirements:
+- Confirming create_intent must overwrite the API's provisional DB fill/refund deadlines from on-chain get_intent (the source of truth), and routers must receive the on-chain fill_deadline_sec as deadlineSec.
+- Guardian shortlist rows whose get_intent returns null or whose timeout/refund keeps failing must back off or be flagged so they cannot occupy the 25-entry guardian batch indefinitely.
+- Execution must read the destination token from the on-chain intent; the API and agent must not independently choose it.
 Reconciliation: Off-chain indexer polls both chains and messaging/attestation APIs (e.g., Circle Iris attestation, LayerZero Scan, relayer status) so UI portfolio state never silently drifts.
 5. Non-Negotiable Technical Guardrails (Protocol 30)
 Protocol 30 SDK & W Addresses: Upgrade all SDKs and XDR decoders to Protocol 30 (mainnet live November 23, 2026) due to CAP-88 ledger header changes, and support muxed contract W strkey addresses (CAP-84) anywhere addresses are parsed, validated, stored, or displayed.
