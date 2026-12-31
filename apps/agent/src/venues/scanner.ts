@@ -1,5 +1,5 @@
 import type { CapitalRail, DestChainKey, MessagingRail, RouteLeg } from "@arbiter/types";
-import { CHAIN_REGISTRY } from "@arbiter/config";
+import { CHAIN_REGISTRY, getAssetConfig, normalize7ToDecimals } from "@arbiter/config";
 
 export interface VenueQuote {
   venue: string;
@@ -18,6 +18,7 @@ export interface ScanRequest {
   destChain: DestChainKey;
   amountIn7d: bigint;
   referencePrice7d: bigint;
+  assetDecimals?: number;
 }
 
 /**
@@ -26,6 +27,11 @@ export interface ScanRequest {
  * and destination DEX/RFQ pools.
  */
 export function scanVenueQuotes(req: ScanRequest): VenueQuote[] {
+  const asset = getAssetConfig(req.assetId);
+  if (asset?.isPermissioned) {
+    throw new Error(`Permissioned asset ${req.assetId} is not supported in M1`);
+  }
+  const assetDecimals = req.assetDecimals ?? asset?.decimals ?? 18;
   const chain = CHAIN_REGISTRY[req.destChain];
   const supportsCctp = chain.cctpDomain !== null;
   const capitalRail: CapitalRail = supportsCctp ? "CIRCLE_CCTP" : "LAYERZERO_USDT0";
@@ -70,7 +76,7 @@ export function scanVenueQuotes(req: ScanRequest): VenueQuote[] {
           tokenIn: supportsCctp ? "USDC" : "USDT0",
           tokenOut: req.assetId,
           amountIn: bridgeOut6d.toString(),
-          expectedOut: (expectedOut7d * 100_000_000_000n).toString(),
+          expectedOut: normalize7ToDecimals(expectedOut7d, assetDecimals).toString(),
           feeUsd7d: "0",
           estimatedEtaSec: Math.round(c.etaSec * 0.25),
         },

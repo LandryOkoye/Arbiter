@@ -15,6 +15,12 @@ import { PrismaService } from "../prisma/prisma.module";
 import { SorobanTxModule, SorobanTxService } from "../stellar/soroban-tx.service";
 import { AuthModule } from "../auth/auth.module";
 import { AuthService } from "../auth/auth.module";
+import { getAssetConfig } from "@arbiter/config";
+import {
+  createSignedNavSnapshot,
+  getNavOraclePublicKeyHex,
+  verifySignedNavSnapshot,
+} from "../oracle/nav-oracle";
 
 enum ComplianceModeDto {
   PERMISSIONLESS = "PERMISSIONLESS",
@@ -60,12 +66,13 @@ export class PolicyCheckDto {
   @Min(0)
   maxSlippageBps!: number;
 
-  @ApiProperty({ example: 15 })
+  @ApiPropertyOptional({ deprecated: true, description: "Ignored; derived from the signed NAV snapshot." })
+  @IsOptional()
   @IsInt()
   @Min(0)
-  pegDriftBps!: number;
+  pegDriftBps?: number;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ deprecated: true, description: "Ignored; permissioned assets are rejected in M1." })
   @IsOptional()
   @IsBoolean()
   complianceApproved?: boolean;
@@ -216,6 +223,20 @@ export class PolicyService {
   ) {
     const violations: string[] = [];
     const amount = BigInt(dto.amountIn7d);
+    const asset = getAssetConfig(dto.assetId);
+    let signedNav: ReturnType<typeof createSignedNavSnapshot> | null = null;
+    if (!asset) {
+      violations.push(`Unsupported asset "${dto.assetId}"`);
+    } else if (asset.isPermissioned) {
+      violations.push(`Asset "${dto.assetId}" is permissioned and unsupported in M1`);
+    } else {
+      signedNav = createSignedNavSnapshot(asset);
+      const validNav = verifySignedNavSnapshot(signedNav, {
+        expectedOraclePublicKeyHex: getNavOraclePublicKeyHex(),
+        maxAgeMs: 300_000,
+      });
+      if (!validNav) violations.push("NAV snapshot signature or freshness check failed");
+    }
 
     if (policy.paused) violations.push("Policy passport is paused");
     if (amount <= 0n) violations.push("Trade amount must be positive");
@@ -225,8 +246,9 @@ export class PolicyService {
     if (dto.maxSlippageBps > policy.maxSlippageBps) {
       violations.push(`Slippage ${dto.maxSlippageBps} bps exceeds cap ${policy.maxSlippageBps} bps`);
     }
-    if (dto.pegDriftBps > policy.maxPegDriftBps) {
-      violations.push(`Peg drift ${dto.pegDriftBps} bps breaches circuit breaker ${policy.maxPegDriftBps} bps`);
+    const pegDriftBps = signedNav?.pegDriftBps;
+    if (pegDriftBps !== undefined && pegDriftBps > policy.maxPegDriftBps) {
+      violations.push(`Peg drift ${pegDriftBps} bps breaches circuit breaker ${policy.maxPegDriftBps} bps`);
     }
     if (policy.approvedChains.length > 0 && !policy.approvedChains.includes(dto.destChain)) {
       violations.push(`Chain "${dto.destChain}" is not approved`);
@@ -246,8 +268,8 @@ export class PolicyService {
       }
     }
 
-    if (policy.complianceMode === "PERMISSIONED" && !dto.complianceApproved) {
-      violations.push("Permissioned RWA requires SEP-8 / AUTH_REQUIRED compliance approval");
+    if (policy.complianceMode === "PERMISSIONED") {
+      violations.push("Permissioned compliance mode is not supported in M1");
     }
 
     const requiresHitl =

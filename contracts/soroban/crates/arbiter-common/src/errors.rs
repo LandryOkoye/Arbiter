@@ -39,4 +39,7 @@ pub enum ArbiterError {
     HitlTermsMismatch = 1032,
     HitlAlreadyUsed = 1033,
     HitlNotApproved = 1034,
+    OracleNotConfigured = 1035,
+    InvalidOracleSignature = 1036,
+    OracleAssetMismatch = 1037,
 }

@@ -22,8 +22,8 @@ describe("Arbiter Agent & Router", () => {
   it("detects peg drift circuit breaker breaches", () => {
     const ok = evaluatePegHealth({
       assetId: "bAAPL",
-      referencePrice7d: 200_000_000n,
-      spotPrice7d: 200_200_000n,
+      referencePrice7d: 2_000_000_000n,
+      spotPrice7d: 2_002_000_000n,
       maxPegDriftBps: 50,
     });
     expect(ok.healthy).toBe(true);
@@ -31,8 +31,8 @@ describe("Arbiter Agent & Router", () => {
 
     const breach = evaluatePegHealth({
       assetId: "bAAPL",
-      referencePrice7d: 200_000_000n,
-      spotPrice7d: 204_000_000n,
+      referencePrice7d: 2_000_000_000n,
+      spotPrice7d: 2_040_000_000n,
       maxPegDriftBps: 50,
     });
     expect(breach.healthy).toBe(false);
@@ -43,12 +43,55 @@ describe("Arbiter Agent & Router", () => {
       assetId: "bAAPL",
       destChain: "base-sepolia",
       amountIn7d: 5_000_000_000n,
-      referencePrice7d: 200_000_000n,
+      referencePrice7d: 2_000_000_000n,
       maxSlippageBps: 50,
     });
     expect(res.route.capitalRail).toBe("CIRCLE_CCTP");
     expect(res.route.messagingRail).toBe("AXELAR_GMP");
     expect(BigInt(res.route.minOutRaw) < BigInt(res.route.expectedOutRaw)).toBe(true);
+  });
+
+  it("quotes 200 USDC at $200/share using registered token decimals", () => {
+    const res = computeBenchmarkRoute({
+      assetId: "bAAPL",
+      destChain: "base-sepolia",
+      amountIn7d: 2_000_000_000n,
+      referencePrice7d: 2_000_000_000n,
+      maxSlippageBps: 50,
+    });
+    expect(res.route.benchmarkPrice7d).toBe("2000000000");
+    expect(BigInt(res.route.expectedOut7d)).toBeGreaterThan(9_900_000n);
+    expect(BigInt(res.route.expectedOut7d)).toBeLessThan(10_000_000n);
+    expect(res.route.expectedOutRaw).toBe(
+      (BigInt(res.route.expectedOut7d) * 10n ** 11n).toString(),
+    );
+
+    const sixDecimals = computeBenchmarkRoute({
+      assetId: "bAAPL",
+      destChain: "base-sepolia",
+      amountIn7d: 2_000_000_000n,
+      referencePrice7d: 2_000_000_000n,
+      maxSlippageBps: 50,
+      assetDecimals: 6,
+    });
+    expect(sixDecimals.route.expectedOutRaw).toBe(
+      (BigInt(sixDecimals.route.expectedOut7d) / 10n).toString(),
+    );
+    expect(sixDecimals.route.expectedOutRaw).not.toBe(
+      (BigInt(sixDecimals.route.expectedOut7d) * 10n ** 11n).toString(),
+    );
+  });
+
+  it("rejects permissioned assets in M1", () => {
+    expect(() =>
+      computeBenchmarkRoute({
+        assetId: "USDY",
+        destChain: "base-sepolia",
+        amountIn7d: 1_000_000_000n,
+        referencePrice7d: 10_700_000n,
+        maxSlippageBps: 50,
+      }),
+    ).toThrow(/Permissioned asset/);
   });
 
   it("selects highest beating solver bid in Gear A or falls back to Gear B", () => {

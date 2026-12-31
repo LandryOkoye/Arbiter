@@ -3,7 +3,7 @@
 use arbiter_common::{
     decode_fill_proof, extend_instance_ttl, extend_persistent_ttl, is_canonical_evm_address_bytes32,
     normalize_7_to_6, normalize_decimals, ArbiterError, AssetProvenance, ExecutionGear, FillProof,
-    IntentSummary, NavSnapshot, ParityConfig, PolicyCheckResult, SagaState,
+    IntentSummary, ParityConfig, PolicyCheckResult, SagaState, SignedNavSnapshot,
 };
 use soroban_sdk::{
     contract, contractclient, contractevent, contractimpl, contracttype, Address, Bytes, BytesN,
@@ -18,7 +18,7 @@ pub trait PolicyInterface {
         caller: Address,
         intent_id: BytesN<32>,
         summary: IntentSummary,
-        nav: NavSnapshot,
+        nav: SignedNavSnapshot,
     ) -> PolicyCheckResult;
     fn is_hitl_approved(env: Env, owner: Address, intent_id: BytesN<32>, terms_hash: BytesN<32>) -> bool;
     fn consume_hitl(env: Env, owner: Address, intent_id: BytesN<32>, terms_hash: BytesN<32>) -> Result<(), ArbiterError>;
@@ -170,13 +170,11 @@ pub struct CreateIntentParams {
     pub asset_provenance: AssetProvenance,
     pub amount_in_7d: i128,
     pub min_out_raw: i128,
-    pub benchmark_price_7d: i128,
     pub max_slippage_bps: u32,
     pub route_hash: BytesN<32>,
     pub auction_duration_sec: u64,
     pub ttl_sec: u64,
-    pub compliance_approved: bool,
-    pub nav: NavSnapshot,
+    pub nav: SignedNavSnapshot,
 }
 
 #[contracttype]
@@ -538,6 +536,10 @@ impl IntentEscrowContract {
         if params.amount_in_7d % 10 != 0 {
             return Err(ArbiterError::InvalidAmount);
         }
+        let benchmark_price_7d = params.nav.reference_price_7d;
+        if benchmark_price_7d <= 0 {
+            return Err(ArbiterError::InvalidAmount);
+        }
         if !is_canonical_evm_address_bytes32(&params.dest_recipient) {
             return Err(ArbiterError::InvalidProof);
         }
@@ -578,7 +580,6 @@ impl IntentEscrowContract {
             amount_in_7d: params.amount_in_7d,
             min_out_raw: params.min_out_raw,
             max_slippage_bps: params.max_slippage_bps,
-                compliance_approved: params.compliance_approved,
             terms_hash: terms_hash.clone(),
         };
         let check = policy.validate_intent(
@@ -603,6 +604,9 @@ impl IntentEscrowContract {
                 1020 => ArbiterError::ChainNotSupported,
                 1031 => ArbiterError::DestinationNotApproved,
                 1034 => ArbiterError::HitlNotApproved,
+                1035 => ArbiterError::OracleNotConfigured,
+                1036 => ArbiterError::InvalidOracleSignature,
+                1037 => ArbiterError::OracleAssetMismatch,
                 _ => ArbiterError::Unauthorized,
             });
         }
@@ -637,7 +641,7 @@ impl IntentEscrowContract {
             dest_token: registration.token,
             dest_token_decimals: registration.decimals,
             amount_in_7d: params.amount_in_7d,
-            benchmark_price_7d: params.benchmark_price_7d,
+            benchmark_price_7d,
             min_out_raw: params.min_out_raw,
             max_slippage_bps: params.max_slippage_bps,
             state: SagaState::IntentCreated,
@@ -658,7 +662,7 @@ impl IntentEscrowContract {
             asset_id: params.asset_id,
             asset_provenance: params.asset_provenance,
             amount_in_7d: params.amount_in_7d,
-            benchmark_price_7d: params.benchmark_price_7d,
+            benchmark_price_7d,
             min_out_raw: params.min_out_raw,
             max_slippage_bps: params.max_slippage_bps,
             route_hash: params.route_hash,
@@ -1029,8 +1033,9 @@ impl IntentEscrowContract {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arbiter_common::encode_fill_proof;
+    use arbiter_common::{encode_fill_proof, encode_signed_nav_payload};
     use clearing_ledger::{ClearingLedgerContract, ClearingLedgerContractClient};
+    use ed25519_dalek::{Signer, SigningKey};
     use messaging_adapter::{AdapterMode, MessagingAdapterContract, MessagingAdapterContractClient};
     use policy_passport::{PolicyConfig, PolicyPassportContract, PolicyPassportContractClient};
     use soroban_sdk::{
@@ -1083,6 +1088,7 @@ mod tests {
 
         let policy = PolicyPassportContractClient::new(&env, &policy_id);
         policy.init(&admin, &escrow_id);
+        policy.set_oracle_public_key(&test_oracle_public_key(&env));
         policy.set_policy(
             &owner,
             &PolicyConfig {
@@ -1172,6 +1178,38 @@ mod tests {
         BytesN::from_array(env, &arr)
     }
 
+    fn test_signing_key() -> SigningKey {
+        SigningKey::from_bytes(&[0x42u8; 32])
+    }
+
+    fn test_oracle_public_key(env: &Env) -> BytesN<32> {
+        BytesN::from_array(env, &test_signing_key().verifying_key().to_bytes())
+    }
+
+    fn signed_nav(
+        env: &Env,
+        asset_id: &str,
+        reference_price_7d: i128,
+        spot_price_7d: i128,
+        peg_drift_bps: u32,
+        observed_at_sec: u64,
+    ) -> SignedNavSnapshot {
+        let mut nav = SignedNavSnapshot {
+            asset_id: String::from_str(env, asset_id),
+            reference_price_7d,
+            spot_price_7d,
+            peg_drift_bps,
+            observed_at_sec,
+            signature: BytesN::from_array(env, &[0u8; 64]),
+        };
+        let payload = encode_signed_nav_payload(env, &nav).unwrap();
+        let mut bytes = std::vec![0u8; payload.len() as usize];
+        payload.copy_into_slice(&mut bytes);
+        let signature = test_signing_key().sign(&bytes).to_bytes();
+        nav.signature = BytesN::from_array(env, &signature);
+        nav
+    }
+
     fn make_params(env: &Env, owner: &Address, id_byte: u8, amount_7d: i128) -> CreateIntentParams {
         CreateIntentParams {
             intent_id: BytesN::from_array(env, &[id_byte; 32]),
@@ -1185,19 +1223,18 @@ mod tests {
             asset_provenance: AssetProvenance::Canonical,
             amount_in_7d: amount_7d,
             min_out_raw: 1_000_000,
-            benchmark_price_7d: 200_000_000,
             max_slippage_bps: 50,
             route_hash: BytesN::from_array(env, &[9u8; 32]),
             auction_duration_sec: 30,
             ttl_sec: 300,
-            compliance_approved: false,
-            nav: NavSnapshot {
-                asset_id: String::from_str(env, "bAAPL"),
-                reference_price_7d: 200_000_000,
-                spot_price_7d: 200_200_000,
-                peg_drift_bps: 10,
-                observed_at_sec: env.ledger().timestamp(),
-            },
+            nav: signed_nav(
+                env,
+                "bAAPL",
+                2_000_000_000,
+                2_000_200_000,
+                10,
+                env.ledger().timestamp(),
+            ),
         }
     }
 
@@ -1316,16 +1353,16 @@ mod tests {
             amount_in_7d: 3_900_000_000,
             min_out_raw: 1_000_000,
             max_slippage_bps: 50,
-            compliance_approved: false,
             terms_hash,
         };
-        let nav = NavSnapshot {
-            asset_id: String::from_str(&f.env, "bAAPL"),
-            reference_price_7d: 200_000_000,
-            spot_price_7d: 200_200_000,
-            peg_drift_bps: 10,
-            observed_at_sec: f.env.ledger().timestamp(),
-        };
+        let nav = signed_nav(
+            &f.env,
+            "bAAPL",
+            2_000_000_000,
+            2_000_200_000,
+            10,
+            f.env.ledger().timestamp(),
+        );
         let committed = f.policy.validate_intent(&f.owner, &f.owner, &intent_id, &summary, &nav);
         assert!(!committed.allowed);
         assert_eq!(committed.error_code, ArbiterError::ExposureCapExceeded as u32);
@@ -1339,10 +1376,14 @@ mod tests {
         assert_eq!(f.ledger.get_record(&id).unwrap().state, SagaState::Refunded);
         assert_eq!(f.vault.balance(&MuxedAddress::from(f.owner.clone())), 3_900_000_000);
 
-        let released_nav = NavSnapshot {
-            observed_at_sec: f.env.ledger().timestamp(),
-            ..nav
-        };
+        let released_nav = signed_nav(
+            &f.env,
+            "bAAPL",
+            2_000_000_000,
+            2_000_200_000,
+            10,
+            f.env.ledger().timestamp(),
+        );
         let released = f.policy.validate_intent(&f.owner, &f.owner, &intent_id, &summary, &released_nav);
         assert!(released.allowed);
     }

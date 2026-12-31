@@ -29,7 +29,13 @@ import { createHash, randomBytes } from "node:crypto";
 import { bytes32ToEvmAddress, computeTermsHash, evmAddressToBytes32 } from "@arbiter/types";
 import { PrismaService } from "../prisma/prisma.module";
 import { SagaStreamGateway } from "../realtime/realtime.module";
-import { MAX_TTL_SEC, resolveRefundGraceSec } from "@arbiter/config";
+import {
+  getAssetConfig,
+  MAX_TTL_SEC,
+  normalize7ToDecimals,
+  resolveRefundGraceSec,
+} from "@arbiter/config";
+import { createSignedNavSnapshot } from "../oracle/nav-oracle";
 import { AuthModule } from "../auth/auth.module";
 import { AuthService } from "../auth/auth.module";
 import { verifyStellarMessageSignature } from "../auth/auth.module";
@@ -77,6 +83,7 @@ export function newIntentId(): string {
 }
 
 function formatUnits(raw: string, decimals: number): string {
+  if (decimals === 0) return raw;
   const digits = raw.padStart(decimals + 1, "0");
   const whole = digits.slice(0, -decimals);
   const fraction = digits.slice(-decimals).replace(/0+$/, "");
@@ -87,6 +94,7 @@ export function buildHitlSigningMessage(params: {
   intentId?: string;
   ownerAddress: string;
   assetId?: string;
+  assetDecimals?: number;
   amountIn7d?: string;
   destRecipient?: string;
   destChain?: string;
@@ -95,11 +103,12 @@ export function buildHitlSigningMessage(params: {
   nonce: string;
   expiresAtMs: number;
 }): string {
+  const assetDecimals = params.assetDecimals ?? 18;
   const amount = params.amountIn7d
     ? `${formatUnits(params.amountIn7d, 7)} USDC (${params.amountIn7d} base units, 7 decimals)`
     : "unspecified";
   const minOut = params.minOutRaw
-    ? `${formatUnits(params.minOutRaw, 18)}${params.assetId ? ` ${params.assetId}` : ""} (${params.minOutRaw} raw units, 18 decimals)`
+    ? `${formatUnits(params.minOutRaw, assetDecimals)}${params.assetId ? ` ${params.assetId}` : ""} (${params.minOutRaw} raw units, ${assetDecimals} decimals)`
     : "unspecified";
   const expiresIso = Number.isFinite(params.expiresAtMs)
     ? new Date(params.expiresAtMs).toISOString()
@@ -356,6 +365,7 @@ export class IntentsService {
       intentId,
       ownerAddress: dto.ownerAddress,
       assetId: dto.assetId,
+      assetDecimals: quote.assetDecimals,
       destChain: dto.destChain,
       destRecipient: destRecipientBytes32,
       destRecipientAddress: bytes32ToEvmAddress(destRecipientBytes32) ?? dto.destRecipient,
@@ -364,7 +374,21 @@ export class IntentsService {
       ttlSec,
       auctionDurationSec,
     };
+    const expiresAtMs = Date.now() + TERMS_NONCE_TTL_MS;
     if (!requiresHitl) {
+      await this.prisma.issuedIntent.create({
+        data: {
+          intentId,
+          termsHash,
+          ownerAddress: dto.ownerAddress,
+          assetId: dto.assetId,
+          destChain: dto.destChain,
+          destRecipient: dto.destRecipient,
+          amountIn7d: dto.amountIn7d,
+          minOutRaw: quote.minOutRaw,
+          expiresAtMs: BigInt(expiresAtMs),
+        },
+      });
       return {
         intentId,
         terms,
@@ -372,17 +396,18 @@ export class IntentsService {
         minOutRaw: quote.minOutRaw,
         requiresHitl,
         nonce: null,
-        expiresAtMs: null,
+        expiresAtMs,
         signingMessage: null,
+        navSnapshot: quote.navSnapshot,
       };
     }
 
     const nonce = randomBytes(16).toString("hex");
-    const expiresAtMs = Date.now() + TERMS_NONCE_TTL_MS;
     const signingMessage = buildHitlSigningMessage({
       intentId,
       ownerAddress: dto.ownerAddress,
       assetId: dto.assetId,
+      assetDecimals: quote.assetDecimals,
       amountIn7d: dto.amountIn7d,
       destRecipient: dto.destRecipient,
       destChain: dto.destChain,
@@ -415,6 +440,7 @@ export class IntentsService {
       nonce,
       expiresAtMs,
       signingMessage,
+      navSnapshot: quote.navSnapshot,
     };
   }
 
@@ -426,19 +452,30 @@ export class IntentsService {
     if (amountIn7d % 10n !== 0n) {
       throw new BadRequestException("amountIn7d must be divisible by 10");
     }
-    // Indicative benchmark: $200/share reference price, 25 bps fee, CCTP + Axelar GMP ETA.
-    const refPrice7d = 200_000_000n;
+    const asset = getAssetConfig(dto.assetId);
+    if (!asset) {
+      throw new BadRequestException(`Unsupported asset: ${dto.assetId}`);
+    }
+    if (asset.isPermissioned) {
+      throw new BadRequestException(
+        `Permissioned asset ${dto.assetId} is not supported in M1`,
+      );
+    }
+    const navSnapshot = createSignedNavSnapshot(asset);
+    const refPrice7d = BigInt(navSnapshot.referencePrice7d);
     const fee7d = (amountIn7d * 25n) / 10_000n;
     const netIn7d = amountIn7d - fee7d;
     const expectedOut7d = (netIn7d * 10_000_000n) / refPrice7d;
     const minOut7d = (expectedOut7d * BigInt(10_000 - dto.maxSlippageBps)) / 10_000n;
-    const expectedOutRaw = expectedOut7d * 100_000_000_000n; // 18 decimals
-    const minOutRaw = minOut7d * 100_000_000_000n;
+    const expectedOutRaw = normalize7ToDecimals(expectedOut7d, asset.decimals);
+    const minOutRaw = normalize7ToDecimals(minOut7d, asset.decimals);
     const now = Date.now();
     const routeHash =
       "0x" +
       createHash("sha256")
-        .update(`${dto.assetId}:${dto.destChain}:${dto.amountIn7d}:${dto.maxSlippageBps}`)
+        .update(
+          `${dto.assetId}:${dto.destChain}:${dto.amountIn7d}:${dto.maxSlippageBps}:${refPrice7d}`,
+        )
         .digest("hex");
 
     return {
@@ -467,6 +504,7 @@ export class IntentsService {
           estimatedEtaSec: 15,
         },
       ],
+      assetDecimals: asset.decimals,
       benchmarkPrice7d: refPrice7d.toString(),
       expectedOutRaw: expectedOutRaw.toString(),
       expectedOut7d: expectedOut7d.toString(),
@@ -474,6 +512,7 @@ export class IntentsService {
       totalFee7d: fee7d.toString(),
       totalEtaSec: 60,
       computedAtMs: now,
+      navSnapshot,
     };
   }
 
@@ -505,6 +544,16 @@ export class IntentsService {
       throw new BadRequestException("destRecipient must be a valid EVM address");
     }
     const requestedIntentId = this.resolveRequestedIntentId(dto.intentId);
+    const termsHash = this.computeTerms({
+      ownerAddress: dto.ownerAddress,
+      assetId: dto.assetId,
+      destChain: dto.destChain,
+      destRecipientBytes32,
+      amountIn7d: dto.amountIn7d,
+      minOutRaw: quote.minOutRaw,
+      ttlSec,
+      auctionDurationSec,
+    });
     const now = Date.now();
     const refundGraceMs = resolveRefundGraceSec(process.env.REFUND_GRACE_SEC) * 1000;
     const fillDeadlineMs = BigInt(now + ttlSec * 1000);
@@ -557,16 +606,6 @@ export class IntentsService {
     };
 
     if (hitlThreshold > 0n && amount >= hitlThreshold) {
-      const termsHash = this.computeTerms({
-        ownerAddress: dto.ownerAddress,
-        assetId: dto.assetId,
-        destChain: dto.destChain,
-        destRecipientBytes32,
-        amountIn7d: dto.amountIn7d,
-        minOutRaw: quote.minOutRaw,
-        ttlSec,
-        auctionDurationSec,
-      });
       return this.prisma.$transaction(async (tx) => {
         const nowMs = BigInt(Date.now());
         const approval = await tx.hitlTermsApproval.findFirst({
@@ -598,7 +637,33 @@ export class IntentsService {
     }
 
     const intentId = requestedIntentId ?? newIntentId();
-    return this.prisma.$transaction((tx) => createRecord(tx, intentId));
+    return this.prisma.$transaction(async (tx) => {
+      if (requestedIntentId) {
+        const nowMs = BigInt(now);
+        const issued = await tx.issuedIntent.findFirst({
+          where: {
+            intentId: requestedIntentId,
+            ownerAddress: dto.ownerAddress,
+            termsHash,
+            used: false,
+            expiresAtMs: { gt: nowMs },
+          },
+        });
+        if (!issued) {
+          throw new BadRequestException(
+            "Intent ID was not issued to this owner for these terms or has expired",
+          );
+        }
+        const consumed = await tx.issuedIntent.updateMany({
+          where: { id: issued.id, used: false },
+          data: { used: true, usedAtMs: nowMs },
+        });
+        if (consumed.count === 0) {
+          throw new BadRequestException("Intent ID has already been used");
+        }
+      }
+      return createRecord(tx, intentId);
+    });
   }
 
 
@@ -658,6 +723,7 @@ export class IntentsService {
         intentId: approval.intentId,
         ownerAddress: approval.ownerAddress,
         assetId: approval.assetId,
+        assetDecimals: getAssetConfig(approval.assetId)?.decimals ?? 18,
         amountIn7d: approval.amountIn7d,
         destRecipient: approval.destRecipient,
         destChain: approval.destChain,

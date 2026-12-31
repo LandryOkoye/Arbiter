@@ -1,39 +1,10 @@
 import type { AssetProvenance, DestChainKey, NavSnapshot } from "@arbiter/types";
+import { getAssetConfig, type AssetConfig } from "@arbiter/config";
 
-export interface AssetRegistryEntry {
-  assetId: string;
-  issuer: string;
-  canonicalChains: DestChainKey[];
-  referencePrice7d: bigint;
-  isPermissioned: boolean;
-}
-
-const REGISTRY: Record<string, AssetRegistryEntry> = {
-  bAAPL: {
-    assetId: "bAAPL",
-    issuer: "backed",
-    canonicalChains: ["base-sepolia", "base", "ethereum"],
-    referencePrice7d: 200_000_000n,
-    isPermissioned: false,
-  },
-  bCSPX: {
-    assetId: "bCSPX",
-    issuer: "backed",
-    canonicalChains: ["base-sepolia", "base", "arbitrum"],
-    referencePrice7d: 580_000_000n,
-    isPermissioned: false,
-  },
-  USDY: {
-    assetId: "USDY",
-    issuer: "ondo",
-    canonicalChains: ["ethereum", "base", "arbitrum", "solana"],
-    referencePrice7d: 10_700_000n,
-    isPermissioned: true,
-  },
-};
+export type AssetRegistryEntry = AssetConfig;
 
 export function getAssetEntry(assetId: string): AssetRegistryEntry | null {
-  return REGISTRY[assetId] ?? null;
+  return getAssetConfig(assetId);
 }
 
 export function classifyAssetProvenance(assetId: string, chain: DestChainKey): AssetProvenance {

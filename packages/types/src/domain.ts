@@ -23,6 +23,16 @@ export interface NavSnapshot {
   source: string;
 }
 
+/** Oracle-signed NAV snapshot consumed by policy checks and Soroban contracts. */
+export interface SignedNavSnapshot extends NavSnapshot {
+  /** Ed25519 signature over the canonical snapshot payload, `0x` + 128 hex chars. */
+  signature: string;
+  /** Stellar G... public key of the oracle signer. */
+  oraclePublicKey: string;
+  /** Raw 32-byte Ed25519 public key as hex, matching Soroban `set_oracle_public_key`. */
+  oraclePublicKeyHex: string;
+}
+
 export interface PolicyPassport {
   owner: StellarAddress;
   maxExposurePerAsset7d: IntString;

@@ -182,9 +182,9 @@ contract ArbiterEvmTest is Test {
             ArbiterDestRouter.SwapAndProveParams({
                 intentId: intentId,
                 tokenIn: address(usdc),
-                amountIn6d: 200e6, // $200 -> 1.0 bAAPL
+                amountIn6d: 200e6, // $200 -> 1.0 bAAPL at $200/share (quote minOut 0.9925125)
                 tokenOut: address(baapl),
-                minOutRaw: 99e16,
+                minOutRaw: 992_512_500_000_000_000,
                 recipient: user,
                 venueAdapter: address(swapAdapter),
                 swapData: "",
@@ -194,6 +194,7 @@ contract ArbiterEvmTest is Test {
         vm.stopPrank();
 
         assertEq(outRaw, 1e18);
+        assertGe(outRaw, 992_512_500_000_000_000);
         assertEq(norm7d, 10_000_000); // 1.0 in 7 decimals
         assertEq(dust, 0);
         assertEq(baapl.balanceOf(user), 1e18);
@@ -224,7 +225,7 @@ contract ArbiterEvmTest is Test {
                 tokenIn: address(usdc),
                 amountIn6d: 200e6,
                 tokenOut: address(baapl),
-                minOutRaw: 99e16,
+                minOutRaw: 992_512_500_000_000_000,
                 recipient: user,
                 venueAdapter: address(swapAdapter),
                 swapData: "",
