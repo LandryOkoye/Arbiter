@@ -3,6 +3,7 @@ import { normalize7To6 } from "@arbiter/sdk";
 import type { DestChainKey, SagaState } from "@arbiter/types";
 import { PrismaClient, type Prisma } from "@prisma/client";
 import type { Hex } from "viem";
+import { selectAuctionWinner } from "./auction/orchestrator.js";
 import { pollCircleIrisV2Message, shouldTriggerTimeoutRefund } from "./executor/gear-b.js";
 import {
   bytes32ToCanonicalEvmAddress,
@@ -277,10 +278,21 @@ export class AgentRunner {
   private async refundAndRecord(intentId: string, nowMs: number, viaState: string) {
     if (!this.sorobanExecutor) return;
     const txHash = await this.sorobanExecutor.refundIntent(intentId);
-    await this.prisma.intent.update({
+    const updated = await this.prisma.intent.update({
       where: { intentId },
       data: { state: "REFUNDED", updatedAtMs: BigInt(nowMs) },
     });
+    if (
+      viaState === "LEG_DISPATCHED" &&
+      updated?.gear === "SOLVER_AUCTION" &&
+      updated.winningSolver &&
+      this.prisma.solver?.updateMany
+    ) {
+      await this.prisma.solver.updateMany({
+        where: { label: updated.winningSolver },
+        data: { fillsFailed: { increment: 1 } },
+      });
+    }
     await this.prisma.intentEvent.create({
       data: {
         intentId,
@@ -352,6 +364,192 @@ export class AgentRunner {
           { intentId },
           new Date(Math.max(nowMs, runAfterMs)),
         );
+      }
+      return;
+    }
+
+    if (step === "CLOSE_AUCTION") {
+      const row = await this.prisma.intent.findUnique({ where: { intentId } });
+      if (!row || row.state !== "AUCTION_OPEN") return;
+
+      let onChain: OnChainIntent | null = null;
+      if (this.sorobanExecutor && row.stellarTxHash) {
+        onChain = await this.sorobanExecutor.getIntent(intentId);
+        if (!onChain) return;
+        await this.persistOnChainDeadlines(intentId, onChain, nowMs);
+        if (onChain.state !== "AUCTION_OPEN") {
+          await this.syncIntentState(intentId, onChain.state, nowMs);
+          return;
+        }
+        if (nowSec > onChain.fillDeadlineSec) return;
+      }
+
+      const auctionDeadlineSec =
+        onChain?.auctionDeadlineSec ?? Math.floor(Number(row.auctionDeadlineMs) / 1000);
+      if (nowSec > auctionDeadlineSec) {
+        if (this.sorobanExecutor && row.stellarTxHash) {
+          await this.enqueueJob(intentId, "DISPATCH_DIRECT_ROUTE", { intentId });
+        }
+        return;
+      }
+
+      const rawBids = this.prisma.solverBid?.findMany
+        ? await this.prisma.solverBid.findMany({
+            where: { intentId, accepted: false },
+            include: { solver: true },
+          })
+        : [];
+      const eligibleBids = rawBids.filter(
+        (b) => b.solver?.active && /^0x[0-9a-fA-F]{40}$/.test(b.solver.evmAddr),
+      );
+      const decision = selectAuctionWinner({
+        bids: eligibleBids.map((b) => ({
+          bidId: b.id,
+          intentId: b.intentId,
+          solver: b.solver.label,
+          destChain: b.destChain as DestChainKey,
+          promisedOutRaw: b.promisedOutRaw,
+          promisedOut7d: b.promisedOut7d,
+          validUntilMs: Number(b.validUntilMs),
+          signature: b.signature,
+        })),
+        benchmarkOutRaw: BigInt(row.minOutRaw),
+        nowMs,
+      });
+
+      if (decision.gear !== "SOLVER_AUCTION" || !decision.winningBid) {
+        if (this.sorobanExecutor && row.stellarTxHash) {
+          await this.enqueueJob(
+            intentId,
+            "DISPATCH_DIRECT_ROUTE",
+            { intentId },
+            new Date(Math.max(nowMs, auctionDeadlineSec * 1000)),
+          );
+        }
+        return;
+      }
+
+      const winningDbBid = eligibleBids.find((b) => b.id === decision.winningBid!.bidId);
+      if (!winningDbBid) return;
+
+      let txHash: string | null = null;
+      if (this.sorobanExecutor && row.stellarTxHash) {
+        txHash = await this.sorobanExecutor.selectSolverAndDispatch({
+          intentIdHex: intentId,
+          solverLabel: winningDbBid.solver.label,
+          promisedOutRaw: BigInt(winningDbBid.promisedOutRaw),
+          expectedFillerEvm: winningDbBid.solver.evmAddr,
+        });
+      }
+
+      await this.prisma.solverBid.update({
+        where: { id: winningDbBid.id },
+        data: { accepted: true },
+      });
+      await this.prisma.intent.update({
+        where: { intentId },
+        data: {
+          state: "LEG_DISPATCHED",
+          gear: "SOLVER_AUCTION",
+          winningSolver: winningDbBid.solver.label,
+          updatedAtMs: nowBig,
+        },
+      });
+      if (this.prisma.solver?.updateMany) {
+        await this.prisma.solver.updateMany({
+          where: { label: winningDbBid.solver.label },
+          data: { fillsWon: { increment: 1 } },
+        });
+      }
+      await this.prisma.intentEvent.create({
+        data: {
+          intentId,
+          state: "LEG_DISPATCHED",
+          step: "SELECT_SOLVER_DISPATCH",
+          txHash,
+          message: txHash
+            ? `Selected Gear A solver ${winningDbBid.solver.label} on Soroban (tx=${txHash})`
+            : `Selected Gear A solver ${winningDbBid.solver.label}`,
+          source: "agent",
+          observedMs: nowBig,
+        },
+      });
+
+      if (
+        this.evmExecutor?.solverRouter &&
+        winningDbBid.solver.evmAddr.toLowerCase() === this.evmExecutor.address.toLowerCase()
+      ) {
+        await this.enqueueJob(intentId, "SOLVER_FILL", {
+          intentId,
+          amountOutRaw: winningDbBid.promisedOutRaw,
+        });
+      }
+      return;
+    }
+
+    if (step === "SOLVER_FILL") {
+      if (!this.sorobanExecutor || !this.evmExecutor?.solverRouter) return;
+      const row = await this.prisma.intent.findUnique({ where: { intentId } });
+      if (!row || row.state !== "LEG_DISPATCHED" || row.gear !== "SOLVER_AUCTION") return;
+
+      const onChain = await this.sorobanExecutor.getIntent(intentId);
+      if (!onChain) return;
+      await this.persistOnChainDeadlines(intentId, onChain, nowMs);
+      if (onChain.state !== "LEG_DISPATCHED") {
+        await this.syncIntentState(intentId, onChain.state, nowMs);
+        return;
+      }
+      if (nowSec > onChain.fillDeadlineSec) return;
+      if (!onChain.destToken || !onChain.destRecipient || !onChain.amountIn7d || !onChain.minOutRaw) {
+        throw new Error(`On-chain intent ${intentId} missing required solver fill fields`);
+      }
+
+      const tokenOut = bytes32ToCanonicalEvmAddress(onChain.destToken, "dest_token");
+      const recipient = bytes32ToCanonicalEvmAddress(onChain.destRecipient, "dest_recipient");
+      const amountIn6d = normalize7To6(BigInt(onChain.amountIn7d)).amount;
+      const minOutRaw = BigInt(onChain.minOutRaw);
+      const amountOutRaw = BigInt((payload.amountOutRaw as string | undefined) ?? onChain.minOutRaw);
+
+      const fill = await this.evmExecutor.fillIntentAsSolver({
+        intentId: intentId as Hex,
+        recipient,
+        tokenOut,
+        amountIn6d,
+        amountOutRaw: amountOutRaw >= minOutRaw ? amountOutRaw : minOutRaw,
+        minOutRaw,
+        deadlineSec: BigInt(onChain.fillDeadlineSec),
+      });
+
+      await this.prisma.intent.update({
+        where: { intentId },
+        data: {
+          destTxHash: fill.txHash,
+          axelarMessageId: fill.messageId ?? fill.txHash,
+          fillProofHash: fill.fillProofHash,
+          realizedOutRaw: fill.realizedOutRaw,
+          realizedOut7d: fill.realizedOut7d,
+          dust7d: fill.dustRaw,
+          updatedAtMs: nowBig,
+        },
+      });
+      await this.prisma.intentEvent.create({
+        data: {
+          intentId,
+          state: "LEG_DISPATCHED",
+          step: "SOLVER_FILL",
+          txHash: fill.txHash,
+          message: `Filled Gear A intent via SolverSettlementRouter and emitted FillProof (tx=${fill.txHash})`,
+          source: "agent",
+          observedMs: nowBig,
+        },
+      });
+
+      if (fill.fillProofPayloadHex) {
+        await this.enqueueJob(intentId, "SETTLE_INTENT", {
+          intentId,
+          fillProofPayloadHex: fill.fillProofPayloadHex,
+          fillProofHash: fill.fillProofHash,
+        });
       }
       return;
     }
@@ -644,10 +842,31 @@ export class AgentRunner {
       }
 
       const settleTxHash = await this.sorobanExecutor.settleIntent(fillProofPayloadHex);
-      await this.prisma.intent.update({
+      const settledRow = await this.prisma.intent.update({
         where: { intentId },
         data: { state: "SETTLED", updatedAtMs: nowBig },
       });
+      if (
+        settledRow?.gear === "SOLVER_AUCTION" &&
+        settledRow.winningSolver &&
+        this.prisma.solver?.findUnique &&
+        this.prisma.solver?.update
+      ) {
+        const solver = await this.prisma.solver.findUnique({
+          where: { label: settledRow.winningSolver },
+        });
+        if (solver && settledRow.createdAtMs !== undefined) {
+          const latencyMs = Math.max(0, nowMs - Number(settledRow.createdAtMs));
+          const priorFills = Math.max(0, solver.fillsWon - 1);
+          const avgLatencyMs = Math.round(
+            (solver.avgLatencyMs * priorFills + latencyMs) / Math.max(1, solver.fillsWon),
+          );
+          await this.prisma.solver.update({
+            where: { id: solver.id },
+            data: { avgLatencyMs },
+          });
+        }
+      }
       await this.prisma.intentEvent.create({
         data: {
           intentId,

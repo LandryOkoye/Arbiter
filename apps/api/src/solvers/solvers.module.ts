@@ -7,6 +7,7 @@ import {
   Headers,
   Injectable,
   Module,
+  Param,
   Post,
   UnauthorizedException,
 } from "@nestjs/common";
@@ -111,20 +112,73 @@ export class SolversService {
     if (BigInt(dto.promisedOutRaw) < BigInt(intent.minOutRaw)) {
       throw new BadRequestException("Bid does not beat intent benchmark minOutRaw");
     }
+    if (BigInt(dto.validUntilMs) <= BigInt(Date.now())) {
+      throw new BadRequestException("Bid validUntilMs must be in the future");
+    }
 
-    const bid = await this.prisma.solverBid.create({
-      data: {
-        intentId: dto.intentId,
-        solverId: solver.id,
-        destChain: dto.destChain,
-        promisedOutRaw: dto.promisedOutRaw,
-        promisedOut7d: dto.promisedOut7d,
-        validUntilMs: BigInt(dto.validUntilMs),
-        signature: dto.signature,
-      },
+    const bid = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.solverBid.create({
+        data: {
+          intentId: dto.intentId,
+          solverId: solver.id,
+          destChain: dto.destChain,
+          promisedOutRaw: dto.promisedOutRaw,
+          promisedOut7d: dto.promisedOut7d,
+          validUntilMs: BigInt(dto.validUntilMs),
+          signature: dto.signature,
+        },
+      });
+      if (tx.railJob?.upsert) {
+        await tx.railJob.upsert({
+          where: { idempotencyKey: `${dto.intentId}:close_auction` },
+          update: {
+            status: "PENDING",
+            lastError: null,
+            runAfter: new Date(),
+            payload: { intentId: dto.intentId, trigger: "bid", bidId: created.id },
+          },
+          create: {
+            idempotencyKey: `${dto.intentId}:close_auction`,
+            intentId: dto.intentId,
+            step: "CLOSE_AUCTION",
+            payload: { intentId: dto.intentId, trigger: "bid", bidId: created.id },
+          },
+        });
+      }
+      return created;
     });
     this.stream.emitBid(dto.intentId, bid);
     return bid;
+  }
+
+  async closeAuction(accessToken: string | undefined, intentId: string) {
+    const caller = await this.authenticatedCaller(accessToken);
+    const intent = await this.prisma.intent.findUnique({ where: { intentId } });
+    if (!intent) {
+      throw new BadRequestException("Intent not found");
+    }
+    const isAdmin = this.adminAddresses().includes(caller);
+    if (!isAdmin && intent.ownerAddress !== caller) {
+      throw new ForbiddenException("Only an admin or the intent owner can close the auction");
+    }
+    if (intent.state !== "AUCTION_OPEN") {
+      throw new BadRequestException(`Intent auction is not open (state=${intent.state})`);
+    }
+    return this.prisma.railJob.upsert({
+      where: { idempotencyKey: `${intentId}:close_auction` },
+      update: {
+        status: "PENDING",
+        lastError: null,
+        runAfter: new Date(),
+        payload: { intentId, trigger: "manual", requestedBy: caller },
+      },
+      create: {
+        idempotencyKey: `${intentId}:close_auction`,
+        intentId,
+        step: "CLOSE_AUCTION",
+        payload: { intentId, trigger: "manual", requestedBy: caller },
+      },
+    });
   }
 
   stats() {
@@ -145,6 +199,11 @@ export class SolversController {
   @Post("bids")
   bid(@Body() dto: SubmitBidDto, @Headers("authorization") accessToken?: string) {
     return this.solvers.submitBid(accessToken, dto);
+  }
+
+  @Post("intents/:id/close-auction")
+  closeAuction(@Param("id") id: string, @Headers("authorization") accessToken?: string) {
+    return this.solvers.closeAuction(accessToken, id);
   }
 
   @Get("stats")
