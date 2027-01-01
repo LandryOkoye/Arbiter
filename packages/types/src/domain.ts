@@ -82,6 +82,10 @@ export interface BenchmarkRoute {
   totalFee7d: IntString;
   totalEtaSec: number;
   computedAtMs: number;
+  /** Quote source label (e.g., "live-evm-adapter", "live-uniswap-v3", "synthetic"). */
+  source?: string;
+  /** True when the winning route quote was fetched from a live venue or on-chain pool. */
+  live?: boolean;
 }
 
 export interface SolverBid {

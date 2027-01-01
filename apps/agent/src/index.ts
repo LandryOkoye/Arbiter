@@ -9,6 +9,7 @@ import { AgentRunner } from "./runner.js";
 loadEnv({ path: resolve(process.cwd(), ".env") });
 loadEnv({ path: resolve(process.cwd(), "../../.env") });
 
+export * from "./venues/live-quoters.js";
 export * from "./venues/scanner.js";
 export * from "./risk/provenance.js";
 export * from "./routing/benchmark.js";

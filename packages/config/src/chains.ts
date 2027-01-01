@@ -44,6 +44,10 @@ export interface ChainConfig {
   rwaDefaultDecimals: number;
   defaultRpcUrl: string;
   explorerBaseUrl: string;
+  /** Canonical USDC ERC-20 address on EVM chains, when known. */
+  usdcAddress?: string;
+  /** Canonical Uniswap V3 QuoterV2 address on EVM chains, when deployed. */
+  uniswapV3QuoterV2?: string;
 }
 
 export const CHAIN_REGISTRY: Record<DestChainKey, ChainConfig> = {
@@ -58,6 +62,8 @@ export const CHAIN_REGISTRY: Record<DestChainKey, ChainConfig> = {
     rwaDefaultDecimals: 18,
     defaultRpcUrl: "https://sepolia.base.org",
     explorerBaseUrl: "https://sepolia.basescan.org",
+    usdcAddress: "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+    uniswapV3QuoterV2: "0xC5290058841028F1614F3A6F0F5816cAd0df5E27",
   },
   base: {
     key: "base",
@@ -70,6 +76,8 @@ export const CHAIN_REGISTRY: Record<DestChainKey, ChainConfig> = {
     rwaDefaultDecimals: 18,
     defaultRpcUrl: "https://mainnet.base.org",
     explorerBaseUrl: "https://basescan.org",
+    usdcAddress: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+    uniswapV3QuoterV2: "0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a",
   },
   "arbitrum-sepolia": {
     key: "arbitrum-sepolia",
