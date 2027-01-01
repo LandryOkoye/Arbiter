@@ -535,6 +535,46 @@ impl IntentEscrowContract {
             .get(&EscrowDataKey::Solver(solver))
     }
 
+    pub fn set_solver_router_evm(
+        env: Env,
+        solver_router_evm: BytesN<32>,
+    ) -> Result<(), ArbiterError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&EscrowDataKey::Admin)
+            .ok_or(ArbiterError::NotInitialized)?;
+        admin.require_auth();
+        if !is_canonical_evm_address_bytes32(&solver_router_evm) {
+            return Err(ArbiterError::InvalidProof);
+        }
+        let mut d = deps(&env)?;
+        d.solver_router_evm = solver_router_evm;
+        env.storage().instance().set(&EscrowDataKey::Deps, &d);
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    pub fn set_dest_router_evm(
+        env: Env,
+        dest_router_evm: BytesN<32>,
+    ) -> Result<(), ArbiterError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&EscrowDataKey::Admin)
+            .ok_or(ArbiterError::NotInitialized)?;
+        admin.require_auth();
+        if !is_canonical_evm_address_bytes32(&dest_router_evm) {
+            return Err(ArbiterError::InvalidProof);
+        }
+        let mut d = deps(&env)?;
+        d.dest_router_evm = dest_router_evm;
+        env.storage().instance().set(&EscrowDataKey::Deps, &d);
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
     pub fn remove_token_registration(
         env: Env,
         asset_id: String,
@@ -2316,5 +2356,24 @@ mod tests {
         }
         let expected = BytesN::from_array(&env, &expected_bytes);
         assert_eq!(terms_hash, expected);
+    }
+
+    #[test]
+    fn test_admin_can_rotate_evm_routers_and_rejects_non_canonical() {
+        let f = setup();
+        let next_solver_router = b32(&f.env, 0x88);
+        let next_dest_router = b32(&f.env, 0x99);
+        f.escrow.set_solver_router_evm(&next_solver_router);
+        f.escrow.set_dest_router_evm(&next_dest_router);
+
+        let stored: DepsConfig = f.env.as_contract(&f.escrow.address, || {
+            f.env.storage().instance().get(&EscrowDataKey::Deps).unwrap()
+        });
+        assert_eq!(stored.solver_router_evm, next_solver_router);
+        assert_eq!(stored.dest_router_evm, next_dest_router);
+
+        let non_canonical = BytesN::from_array(&f.env, &[0xffu8; 32]);
+        assert!(f.escrow.try_set_solver_router_evm(&non_canonical).is_err());
+        assert!(f.escrow.try_set_dest_router_evm(&non_canonical).is_err());
     }
 }
