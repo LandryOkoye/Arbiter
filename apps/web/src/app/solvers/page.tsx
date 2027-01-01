@@ -73,12 +73,12 @@ export default function SolversHealthPage() {
     <>
       {!wallet.apiOnline && (
         <div className="card-subtle" style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-          API offline — start <span className="mono">@arbiter/api</span> to load live solver stats, parity snapshots, and Soroban TTL entries.
+          Service is currently unavailable — please try again once it&apos;s back online.
         </div>
       )}
       {loadError && (
         <div className="t-wallet-error" role="alert">
-          Failed to load solvers &amp; health telemetry: {loadError}
+          Couldn&apos;t load network status: {loadError}
         </div>
       )}
 
@@ -286,8 +286,8 @@ export default function SolversHealthPage() {
           ) : (
             <p className="muted" style={{ margin: 0 }}>
               {wallet.apiOnline
-                ? "No TTL entries tracked yet — run @arbiter/indexer to populate live ledger lifetimes."
-                : "API offline."}
+                ? "No contract lifetime entries tracked yet."
+                : "Unavailable while offline."}
             </p>
           )}
         </section>

@@ -11,17 +11,92 @@ export function authHeaders(accessToken: string | null | undefined): Record<stri
   return accessToken ? { Authorization: `Bearer ${accessToken}` } : {};
 }
 
+export function formatFriendlyError(status: number, rawBody: string): string {
+  let message = rawBody.trim();
+  try {
+    const parsed = JSON.parse(rawBody) as { message?: string | string[]; error?: string };
+    if (Array.isArray(parsed.message)) {
+      message = parsed.message.join(", ");
+    } else if (typeof parsed.message === "string" && parsed.message.trim()) {
+      message = parsed.message.trim();
+    } else if (typeof parsed.error === "string" && parsed.error.trim()) {
+      message = parsed.error.trim();
+    }
+  } catch {
+    // plain text response
+  }
+
+  const lower = message.toLowerCase();
+  if (/error\(contract,\s*#10\)(?!\d)/i.test(message)) {
+    return "Not enough USDC in your wallet for this transaction. Enter a smaller amount or add funds.";
+  }
+  if (lower.includes("error(contract, #1009)") || lower.includes("insufficient balance") || lower.includes("underfunded")) {
+    return "Not enough balance for this transaction. Enter a smaller amount.";
+  }
+  if (lower.includes("error(contract, #1001)") || lower.includes("policy passport is paused")) {
+    return "This action is temporarily paused.";
+  }
+  if (lower.includes("error(contract, #1010)")) {
+    return "Price moved past your slippage limit. Adjust your limit or try again.";
+  }
+  if (lower.includes("error(contract, #1011)")) {
+    return "This trade exceeds your exposure limit. Enter a smaller amount or update your limits.";
+  }
+  if (lower.includes("error(contract, #1016)")) {
+    return "Additional compliance approval is required for this asset.";
+  }
+  if (lower.includes("error(contract, #1019)") || lower.includes("stale oracle")) {
+    return "Price data expired. Refresh and try again.";
+  }
+  if (lower.includes("error(contract, #1012)") || lower.includes("peg drift")) {
+    return "Price moved too far from the reference price. Try again in a moment.";
+  }
+  if (lower.includes("error(contract, #1022)")) {
+    return "This feature isn't set up yet.";
+  }
+  if (lower.includes("error(contract, #1023)")) {
+    return "Enter a valid positive amount.";
+  }
+  if (lower.includes("trustline")) {
+    return "Your wallet needs a USDC trustline on Testnet before depositing.";
+  }
+  if (lower.includes("not configured")) {
+    return "Network setup isn't finished yet. Please try again shortly.";
+  }
+  if (lower.includes("account not found") || lower.includes("was not found on")) {
+    return "Wallet account wasn't found on Testnet. Make sure Freighter is set to Testnet and funded.";
+  }
+  if (lower.includes("user rejected") || lower.includes("declined") || lower.includes("canceled")) {
+    return "Action was canceled in Freighter.";
+  }
+  if (status === 401 && (!message || lower === "unauthorized")) {
+    return "Your session expired — please sign in again.";
+  }
+  if (status === 502 || status === 503 || status === 504) {
+    return "The service is temporarily unavailable. Please try again shortly.";
+  }
+  if (status >= 500 || lower === "internal server error") {
+    return "Something went wrong on our end. Please try again in a moment.";
+  }
+  return message || "Something went wrong. Please try again.";
+}
+
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_URL}${path}`, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${API_URL}${path}`, {
+      ...init,
+      headers: {
+        "Content-Type": "application/json",
+        ...(init?.headers ?? {}),
+      },
+    });
+  } catch {
+    throw new Error("Unable to reach the service. Please check your connection and try again.");
+  }
   if (!res.ok) {
     const body = await res.text().catch(() => res.statusText);
-    throw new Error(`API ${res.status}: ${body}`);
+    throw new Error(formatFriendlyError(res.status, body));
   }
   return (await res.json()) as T;
 }
@@ -68,7 +143,7 @@ export function formatUnits7d(raw: string | bigint | null | undefined): string {
 export function usdcTo7d(input: string): string {
   const trimmed = input.trim();
   if (!/^\d+(?:\.\d{1,7})?$/.test(trimmed)) {
-    throw new Error("Enter a valid non-negative USDC amount (up to 7 decimal places)");
+    throw new Error("Enter a valid USDC amount (up to 7 decimal places).");
   }
   const [whole, frac = ""] = trimmed.split(".");
   return (BigInt(whole ?? "0") * 10_000_000n + BigInt(frac.padEnd(7, "0"))).toString();

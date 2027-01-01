@@ -104,12 +104,12 @@ export default function LedgerPage() {
     <>
       {!wallet.apiOnline && (
         <div className="card-subtle" style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-          API offline — start <span className="mono">@arbiter/api</span> to load the live clearing ledger and corporate actions.
+          Service is currently unavailable — please try again once it&apos;s back online.
         </div>
       )}
       {loadError && (
         <div className="t-wallet-error" role="alert">
-          Failed to load clearing ledger: {loadError}
+          Couldn&apos;t load trade history: {loadError}
         </div>
       )}
 
@@ -238,10 +238,10 @@ export default function LedgerPage() {
                 <tr>
                   <td colSpan={6} style={{ textAlign: "center", color: "var(--text-muted)", padding: 24 }}>
                     {!wallet.apiOnline
-                      ? "API offline — no live ledger data loaded."
+                      ? "Trade history is unavailable while offline."
                       : loading
-                        ? "Loading ledger entries…"
-                        : "No intents recorded in the clearing ledger yet."}
+                        ? "Loading trades…"
+                        : "No trades recorded yet."}
                   </td>
                 </tr>
               )}
@@ -285,7 +285,7 @@ export default function LedgerPage() {
               {actions.length === 0 && (
                 <tr>
                   <td colSpan={5} style={{ textAlign: "center", color: "var(--text-muted)", padding: 24 }}>
-                    {wallet.apiOnline ? "No corporate actions logged yet." : "API offline."}
+                    {wallet.apiOnline ? "No corporate actions yet." : "Unavailable while offline."}
                   </td>
                 </tr>
               )}
