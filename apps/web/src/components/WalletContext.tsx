@@ -114,7 +114,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     });
     const signed = await signMessage(ch.message, { address: addr });
     if (signed.error || !signed.signedMessage) {
-      throw new Error(signed.error ?? "Authentication signing rejected in Freighter");
+      throw new Error(signed.error ?? "Sign-in was canceled in Freighter.");
     }
     const signature = normalizeFreighterSignature(signed.signedMessage);
     const verify = await apiFetch<{ accessToken: string }>("/v1/auth/verify", {
@@ -136,11 +136,11 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       const online = apiOnlineRef.current || (await checkApiHealth());
       updateApiOnline(online);
       if (!online) {
-        throw new Error("API is offline — start @arbiter/api to sign in.");
+        throw new Error("Service is currently unavailable. Please try again shortly.");
       }
       return await authenticateAddress(address);
     } catch (authErr) {
-      setError(`Sign-in failed: ${(authErr as Error).message}`);
+      setError(`Couldn't sign in: ${(authErr as Error).message}`);
       return null;
     } finally {
       setConnecting(false);
@@ -153,12 +153,12 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     try {
       const check = await freighterIsConnected();
       if (!check.isConnected) {
-        setError("Freighter extension not detected — install Freighter on Testnet to sign live transactions.");
+        setError("Freighter wallet wasn't found. Install the extension and switch it to Testnet to continue.");
         return;
       }
       const access = await requestAccess();
       if (access.error || !access.address) {
-        setError(access.error ?? "Freighter access denied");
+        setError(access.error ?? "Wallet connection was canceled in Freighter.");
         return;
       }
       const addr = access.address;
@@ -171,7 +171,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
           await authenticateAddress(addr);
         } catch (authErr) {
           setAccessToken(null);
-          setError(`Wallet connected (read-only): ${(authErr as Error).message}`);
+          setError(`Connected in read-only mode. ${(authErr as Error).message}`);
         }
       }
     } catch (err) {
@@ -190,11 +190,11 @@ export function WalletProvider({ children }: { children: ReactNode }) {
   const signAuthMessage = useCallback(
     async (message: string) => {
       if (!address) {
-        throw new Error("Connect Freighter wallet first");
+        throw new Error("Connect Freighter first.");
       }
       const res = await signMessage(message, { address });
       if (res.error || !res.signedMessage) {
-        throw new Error(res.error ?? "Message signing rejected in Freighter");
+        throw new Error(res.error ?? "Approval was canceled in Freighter.");
       }
       return normalizeFreighterSignature(res.signedMessage);
     },
@@ -208,17 +208,17 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       opts?: { waitForConfirmation?: boolean },
     ) => {
       if (!address) {
-        throw new Error("Connect Freighter wallet first");
+        throw new Error("Connect Freighter first.");
       }
       if (!accessToken) {
-        throw new Error("Sign in with Freighter to authenticate before submitting transactions");
+        throw new Error("Please sign in with Freighter first.");
       }
       const res = await signTransaction(unsignedXdr, {
         networkPassphrase,
         address,
       });
       if (res.error || !res.signedTxXdr) {
-        throw new Error(res.error ?? "Transaction signing rejected in Freighter");
+        throw new Error(res.error ?? "Transaction was canceled in Freighter.");
       }
       return apiFetch<{ hash: string }>("/v1/treasury/tx/submit", {
         method: "POST",

@@ -6,6 +6,7 @@ import { useWallet } from "@/components/WalletContext";
 import {
   apiFetch,
   authHeaders,
+  formatFriendlyError,
   usdcTo7d,
   type ApiIssuerFlagsReport,
   type ApiPolicyMirror,
@@ -59,7 +60,7 @@ export default function PolicyPage() {
     setIssuerFlags(null);
     try {
       if (!wallet.apiOnline) {
-        throw new Error("API is offline — start @arbiter/api to query Horizon issuer flags.");
+        throw new Error("Service is currently unavailable — please try again shortly.");
       }
       const trimmed = issuerInput.trim();
       const report = await apiFetch<ApiIssuerFlagsReport>(
@@ -101,7 +102,7 @@ export default function PolicyPage() {
       } else {
         setLoadedFromApi(false);
         setDelegatedAgents([]);
-        setStatusMsg("No policy passport saved yet for this address — review defaults and click Save.");
+        setStatusMsg("No safety limits saved yet — review the defaults below and click Save.");
       }
     } catch (err) {
       setLoadError((err as Error).message);
@@ -120,15 +121,15 @@ export default function PolicyPage() {
     setStatusMsg(null);
     try {
       if (!wallet.apiOnline) {
-        setStatusMsg("API offline — start @arbiter/api to persist and sign your Policy Passport.");
+        setStatusMsg("Service is currently unavailable — please try again shortly.");
         return;
       }
       if (!wallet.address) {
-        setStatusMsg("Connect Freighter to sign and save your Policy Passport.");
+        setStatusMsg("Connect Freighter to save your safety limits.");
         return;
       }
       if (!wallet.accessToken) {
-        setStatusMsg("Click Sign in in the top bar to authenticate with Freighter first.");
+        setStatusMsg("Click Sign in in the top bar to continue.");
         return;
       }
 
@@ -162,19 +163,21 @@ export default function PolicyPage() {
           headers,
           body: JSON.stringify(payload),
         });
-        setStatusMsg(`Policy Passport submitted on Soroban and mirrored to API (tx=${res.hash}).`);
+        setStatusMsg(`Safety limits saved (tx=${res.hash}).`);
       } else {
         await apiFetch("/v1/policy/tx/update", {
           method: "POST",
           headers,
           body: JSON.stringify(payload),
         });
-        setStatusMsg(`Policy mirror saved in Postgres (${built.error ?? "Soroban XDR skipped"}).`);
+        setStatusMsg(
+          `Safety limits saved (${built.error ? formatFriendlyError(400, built.error) : "network setup pending"}).`,
+        );
       }
       setLoadedFromApi(true);
       setSaved(true);
     } catch (err) {
-      setStatusMsg(`Policy update error: ${(err as Error).message}`);
+      setStatusMsg(`Couldn't save safety limits: ${(err as Error).message}`);
     } finally {
       setSaving(false);
     }
@@ -184,7 +187,7 @@ export default function PolicyPage() {
     <>
       {loadError && (
         <div className="t-wallet-error" role="alert">
-          Failed to load policy passport: {loadError}
+          Couldn&apos;t load safety limits: {loadError}
         </div>
       )}
 
@@ -206,7 +209,7 @@ export default function PolicyPage() {
             </button>
             <span className={`pill ${loadedFromApi ? "ok" : ""}`}>
               <span className="pill-dot" />
-              {loadedFromApi ? "Loaded from API" : wallet.apiOnline ? "Unsaved Draft" : "API Offline"}
+              {loadedFromApi ? "Saved" : wallet.apiOnline ? "Draft" : "Unavailable"}
             </span>
           </div>
         </div>

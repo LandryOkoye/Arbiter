@@ -16,6 +16,7 @@ import { useWallet } from "@/components/WalletContext";
 import {
   apiFetch,
   authHeaders,
+  formatFriendlyError,
   formatUsd,
   usdcTo7d,
   type TreasurySummaryResponse,
@@ -83,15 +84,15 @@ export default function TreasuryPage() {
     setStatus(null);
     try {
       if (!wallet.apiOnline) {
-        setStatus("API is offline — start @arbiter/api before building Soroban vault transactions.");
+        setStatus("Service is currently unavailable — please try again shortly.");
         return;
       }
       if (!wallet.address) {
-        setStatus("Connect Freighter to sign a live Soroban vault transaction.");
+        setStatus("Connect Freighter to continue.");
         return;
       }
       if (!wallet.accessToken) {
-        setStatus("Click Sign in in the top bar to authenticate with Freighter first.");
+        setStatus("Click Sign in in the top bar to continue.");
         return;
       }
       const amount7d = usdcTo7d(amount);
@@ -105,14 +106,24 @@ export default function TreasuryPage() {
         body: JSON.stringify({ address: wallet.address, amount7d }),
       });
       if (!tx.unsignedXdr) {
-        setStatus(tx.error ?? "Failed to build unsigned Soroban XDR");
+        setStatus(
+          tx.error
+            ? formatFriendlyError(400, tx.error)
+            : "Couldn't prepare this transaction. Please try again.",
+        );
         return;
       }
       const submitted = await wallet.signAndSubmitXdr(tx.unsignedXdr, tx.networkPassphrase);
-      setStatus(`Submitted ${kind} on Stellar Testnet (tx=${submitted.hash}).`);
+      const verb =
+        kind === "deposit"
+          ? "Deposit submitted"
+          : kind === "withdraw"
+            ? "Withdrawal submitted"
+            : "Moved funds to yield";
+      setStatus(`${verb} (tx=${submitted.hash}).`);
       await loadSummary();
     } catch (err) {
-      setStatus(`Vault ${kind} error: ${(err as Error).message}`);
+      setStatus((err as Error).message);
     } finally {
       setBusy(false);
     }
@@ -133,51 +144,51 @@ export default function TreasuryPage() {
     <>
       {!wallet.apiOnline && (
         <div className="card-subtle" style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-          API offline — start <span className="mono">@arbiter/api</span> and connect Freighter to view live Soroban vault balances.
+          Service is currently unavailable — please try again once it&apos;s back online and connect Freighter to view your balances.
         </div>
       )}
       {wallet.apiOnline && !wallet.address && (
         <div className="card-subtle" style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-          Connect Freighter to load live Soroban vault balances and sign deposits or withdrawals.
+          Connect Freighter to view your vault balances, deposit, withdraw, or earn yield.
         </div>
       )}
       {loadError && (
         <div className="t-wallet-error" role="alert">
-          Failed to load treasury summary: {loadError}
+          Couldn&apos;t load balances: {loadError}
         </div>
       )}
 
       <div className="grid-3">
         <div className="kpi-card">
-          <span className="kpi-label">Liquid USDC (Soroban Vault)</span>
+          <span className="kpi-label">Available USDC</span>
           <div className="kpi-row">
             <div className="kpi">{hasLiveSummary ? formatUsd(liquid) : "—"}</div>
             <span className={`delta-pill ${hasLiveSummary ? "ok" : ""}`}>
               {hasLiveSummary ? "Live" : "Offline"}
             </span>
           </div>
-          <span className="muted">Available for instant escrow lock</span>
+          <span className="muted">Ready to trade or withdraw</span>
         </div>
         <div className="kpi-card">
-          <span className="kpi-label">Parked in Idle Yield</span>
+          <span className="kpi-label">Parked in Yield</span>
           <div className="kpi-row">
             <div className="kpi">{hasLiveSummary ? formatUsd(yieldParked) : "—"}</div>
             <span className="delta-pill">
-              {summary?.yieldSource ?? "M1 Mock"}
+              {summary?.yieldSource ?? "Demo Yield"}
               {exchangeRateLabel ? ` · ${exchangeRateLabel}` : ""}
             </span>
           </div>
-          <span className="muted">Auto-unwinds when trade exceeds liquid</span>
+          <span className="muted">Automatically unlocked when needed for a trade</span>
         </div>
         <div className="kpi-card">
-          <span className="kpi-label">Active Escrow Locks</span>
+          <span className="kpi-label">Reserved for Open Trades</span>
           <div className="kpi-row">
             <div className="kpi">{hasLiveSummary ? formatUsd(escrow) : "—"}</div>
             <span className="delta-pill">
-              {hasLiveSummary ? `${openEscrows} ${openEscrows === 1 ? "Saga" : "Sagas"}` : "—"}
+              {hasLiveSummary ? `${openEscrows} ${openEscrows === 1 ? "Trade" : "Trades"}` : "—"}
             </span>
           </div>
-          <span className="muted">Open intents in Postgres control plane</span>
+          <span className="muted">Held safely until each trade completes or refunds</span>
         </div>
       </div>
 
@@ -250,7 +261,7 @@ export default function TreasuryPage() {
               <h2>Vault Deposit / Withdraw</h2>
             </div>
             <span className="mono muted" style={{ fontSize: 10.5 }}>
-              7d SAC USDC
+              USDC (Testnet)
             </span>
           </div>
           <div className="field">
@@ -333,7 +344,7 @@ export default function TreasuryPage() {
                   <StrKeyBadge address={vaultContractId} />
                 ) : (
                   <span className="mono muted" style={{ fontSize: 12 }}>
-                    SOROBAN_TREASURY_VAULT_ID not configured
+                    Vault contract not configured yet
                   </span>
                 )}
                 <div
@@ -357,7 +368,7 @@ export default function TreasuryPage() {
             onClick={() => void copyVault()}
           >
             {copied ? <IconCheck size={13} /> : <IconCopy size={13} />}
-            <span>{copied ? "Copied contract ID" : "Copy Vault Contract ID"}</span>
+            <span>{copied ? "Copied vault ID" : "Copy Vault ID"}</span>
           </button>
         </section>
       </div>

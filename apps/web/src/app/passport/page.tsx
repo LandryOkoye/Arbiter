@@ -54,10 +54,10 @@ export default function PassportPlaygroundPage() {
     setLiveResult(null);
     try {
       if (!wallet.apiOnline) {
-        throw new Error("API is offline — start @arbiter/api to run a live policy check.");
+        throw new Error("Service is currently unavailable — please try again shortly.");
       }
       if (!effectiveOwner) {
-        throw new Error("Connect Freighter or enter a Stellar owner address first.");
+        throw new Error("Connect Freighter or enter a wallet address first.");
       }
       if (amountError) {
         throw new Error(amountError);
@@ -165,12 +165,12 @@ export default function PassportPlaygroundPage() {
             disabled={checking || amt < 0}
             onClick={() => void runLiveCheck()}
           >
-            {checking ? "Querying API…" : "Run Live /v1/policy/check"}
+            {checking ? "Checking…" : "Run Check"}
           </button>
           {liveResult && (
             <span className="pill ok">
               <span className="pill-dot" />
-              Live API result
+              Check complete
             </span>
           )}
         </div>
@@ -185,8 +185,7 @@ export default function PassportPlaygroundPage() {
           <RiskCheckCard result={liveResult} />
         ) : (
           <div className="card-subtle muted" style={{ fontSize: 12 }}>
-            Run a live check against <span className="mono">POST /v1/policy/check</span> to evaluate the
-            owner&apos;s saved Policy Passport and signed NAV snapshot.
+            Run a check to see if this trade passes the wallet&apos;s saved safety limits and current market price.
           </div>
         )}
       </section>

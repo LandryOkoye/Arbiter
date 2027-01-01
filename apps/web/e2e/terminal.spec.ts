@@ -243,7 +243,7 @@ test.describe("Arbiter web E2E", () => {
     await page.goto("/treasury");
     await expect(page.getByRole("button", { name: "Park in Yield" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Deposit USDC" })).toBeVisible();
-    await expect(page.getByText("Connect Freighter to load live Soroban vault balances")).toBeVisible();
+    await expect(page.getByText("Connect Freighter to view your vault balances")).toBeVisible();
     expect(errors).toEqual([]);
   });
 
@@ -256,7 +256,7 @@ test.describe("Arbiter web E2E", () => {
     await expect(page.getByText("solver-alpha")).toBeVisible();
     await expect(page.getByText("SPLIT", { exact: true })).toBeVisible();
     await page.getByLabel("Filter clearing ledger").fill("nonexistent");
-    await expect(page.getByText("No intents recorded in the clearing ledger yet.")).toBeVisible();
+    await expect(page.getByText("No trades recorded yet.")).toBeVisible();
     expect(errors).toEqual([]);
   });
 
@@ -280,16 +280,17 @@ test.describe("Arbiter web E2E", () => {
 
     await page.goto("/passport");
     await page.locator("#pg-owner").fill(SAMPLE_OWNER);
-    await page.getByRole("button", { name: "Run Live /v1/policy/check" }).click();
-    await expect(page.getByText("Live API result")).toBeVisible();
+    await page.getByRole("button", { name: "Run Check" }).click();
+    await expect(page.getByText("Check complete")).toBeVisible();
     expect(errors).toEqual([]);
   });
 
   test("surfaces offline guidance when API is unreachable", async ({ page }) => {
+    await page.routeWebSocket("**/socket.io/**", (ws) => ws.close());
     await page.route("**/socket.io/**", (route) => route.abort());
     await page.route("**/v1/**", (route) => route.abort());
 
     await page.goto("/ledger");
-    await expect(page.getByText(/API offline — start/)).toBeVisible();
+    await expect(page.getByText(/Service is currently unavailable/)).toBeVisible();
   });
 });

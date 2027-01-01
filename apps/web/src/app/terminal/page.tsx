@@ -22,6 +22,7 @@ import {
   apiFetch,
   authHeaders,
   exportRowsToCsv,
+  formatFriendlyError,
   formatUsd,
   formatUsdc7d,
   shortId,
@@ -224,9 +225,10 @@ export default function TerminalPage() {
 
   useEffect(() => {
     if (wallet.lastSagaEvent?.state) {
-      setSagaState(wallet.lastSagaEvent.state as SagaState);
+      const nextState = wallet.lastSagaEvent.state as SagaState;
+      setSagaState(nextState);
       setSubmitNote(
-        `Live stream: ${shortId(wallet.lastSagaEvent.intentId)} → ${wallet.lastSagaEvent.state}`,
+        `Order ${shortId(wallet.lastSagaEvent.intentId)} updated: ${STATUS_BADGE[nextState]?.label ?? nextState}`,
       );
       void loadWorkspaceData();
     }
@@ -269,18 +271,18 @@ export default function TerminalPage() {
   } else if (BigInt(amountIn7d) <= 0n) {
     violations.push("Enter a positive USDC amount");
   } else if (BigInt(amountIn7d) % 10n !== 0n) {
-    violations.push("Amount in 7d units must be divisible by 10 (6-decimal CCTP boundary)");
+    violations.push("Use up to 6 decimal places for cross-chain transfers.");
   }
   if (maxTradeLimit !== null && maxTradeLimit > 0 && amountNum > maxTradeLimit) {
-    violations.push(`Exceeds policy passport max trade size (${formatUsd(maxTradeLimit)})`);
+    violations.push(`Amount is above your max trade limit (${formatUsd(maxTradeLimit)}).`);
   }
   if (!Number.isInteger(slippageNum) || slippageNum < 0) {
-    violations.push("Slippage bps must be a non-negative integer");
+    violations.push("Enter a whole number (0 or higher) for max slippage.");
   } else if (slippageNum > maxSlippageCap) {
-    violations.push(`Slippage exceeds cap (${maxSlippageCap} bps)`);
+    violations.push(`Max slippage is above your limit (${maxSlippageCap} bps).`);
   }
   if (!/^0x[0-9a-fA-F]{40}$/.test(destRecipient)) {
-    violations.push("Destination recipient must be a valid 0x EVM address");
+    violations.push("Enter a valid 0x destination wallet address.");
   }
   const allowed = violations.length === 0;
   const expectedShares =
@@ -408,15 +410,15 @@ export default function TerminalPage() {
     setSubmitNote(null);
 
     if (!wallet.apiOnline) {
-      setSubmitNote("API offline — start @arbiter/api to request server terms and queue intents.");
+      setSubmitNote("Service is currently unavailable — please try again shortly.");
       return;
     }
     if (!wallet.address) {
-      setSubmitNote("Connect Freighter first to request intent terms.");
+      setSubmitNote("Connect Freighter first to place a trade.");
       return;
     }
     if (!wallet.accessToken) {
-      setSubmitNote("Click Sign in in the top bar to authenticate with Freighter first.");
+      setSubmitNote("Click Sign in in the top bar to continue.");
       return;
     }
 
@@ -439,15 +441,13 @@ export default function TerminalPage() {
           body: JSON.stringify(trade),
         });
         setServerTerms(terms);
-        setSubmitNote(
-          `Server terms received. termsHash ${shortId(terms.termsHash, 10, 6)} · minOutRaw ${terms.minOutRaw}`,
-        );
+        setSubmitNote("Quote ready — review the summary below and click to continue.");
         return;
       }
 
       if (serverTerms.requiresHitl) {
         if (!serverTerms.signingMessage || !serverTerms.nonce) {
-          throw new Error("Server terms missing HITL signing challenge");
+          throw new Error("Couldn't load the approval prompt. Please try again.");
         }
         const signature = await wallet.signAuthMessage(serverTerms.signingMessage);
         await apiFetch<{ signature: string }>("/v1/intents/hitl-approve", {
@@ -494,7 +494,7 @@ export default function TerminalPage() {
           },
         );
         if (hitlTx.unsignedXdr) {
-          setSubmitNote("Confirming on-chain HITL approval in Freighter…");
+          setSubmitNote("Confirm the approval in Freighter…");
           await wallet.signAndSubmitXdr(hitlTx.unsignedXdr, hitlTx.networkPassphrase, {
             waitForConfirmation: true,
           });
@@ -511,12 +511,12 @@ export default function TerminalPage() {
       );
 
       if (createTx.unsignedXdr) {
-        setSubmitNote("Sign Soroban create_intent escrow lock in Freighter…");
+        setSubmitNote("Confirm the trade in Freighter to lock your USDC…");
         const submitted = await wallet.signAndSubmitXdr(
           createTx.unsignedXdr,
           createTx.networkPassphrase,
         );
-        setSubmitNote(`Confirming ${shortId(submitted.hash, 10, 6)} and syncing deadlines…`);
+        setSubmitNote(`Waiting for network confirmation (tx=${submitted.hash})…`);
         const confirmed = await apiFetch<ApiIntent>(`/v1/intents/${created.intentId}/confirm`, {
           method: "POST",
           headers,
@@ -524,16 +524,16 @@ export default function TerminalPage() {
         });
         setSagaState(confirmed.state);
         setSubmitNote(
-          `Locked on Soroban (tx=${shortId(submitted.hash, 10, 6)}) · fill deadline ${new Date(Number(confirmed.fillDeadlineMs)).toLocaleTimeString()}`,
+          `Trade submitted and locked (tx=${submitted.hash}). Deadline: ${new Date(Number(confirmed.fillDeadlineMs)).toLocaleTimeString()}.`,
         );
       } else {
         setSubmitNote(
-          `Recorded intent ${shortId(created.intentId, 10, 6)} in Postgres (${createTx.error ?? "Soroban contract ID not configured"}).`,
+          `Trade saved (${shortId(created.intentId, 10, 6)}), waiting for network setup (${createTx.error ? formatFriendlyError(400, createTx.error) : "not ready yet"}).`,
         );
       }
       await loadWorkspaceData();
     } catch (err) {
-      setSubmitNote(`Intent error: ${(err as Error).message}`);
+      setSubmitNote(`Couldn't place trade: ${(err as Error).message}`);
     } finally {
       setRunning(false);
     }
@@ -907,41 +907,44 @@ export default function TerminalPage() {
               {serverTerms && (
                 <div
                   className="card-subtle"
-                  aria-label="Server terms"
-                  style={{ display: "flex", flexDirection: "column", gap: 6 }}
+                  aria-label="Quote summary"
+                  style={{ display: "flex", flexDirection: "column", gap: 8 }}
                 >
-                  <div className="muted">Server terms</div>
-                  <div className="mono" style={{ fontSize: 12, wordBreak: "break-all" }}>
-                    <div>intentId: {serverTerms.intentId}</div>
-                    <div>asset: {serverTerms.terms.assetId}</div>
-                    <div>amount: {serverTerms.terms.amountIn7d} (7d)</div>
-                    <div>chain: {serverTerms.terms.destChain}</div>
-                    <div>recipient: {serverTerms.terms.destRecipientAddress}</div>
-                    <div>minOutRaw: {serverTerms.minOutRaw}</div>
-                    <div>termsHash: {serverTerms.termsHash}</div>
-                    <div>
-                      ttlSec: {serverTerms.terms.ttlSec} · auction:{" "}
-                      {serverTerms.terms.auctionDurationSec}s
+                  <div className="muted">Quote summary</div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
+                      <span className="muted">Order</span>
+                      <span className="mono">{shortId(serverTerms.intentId, 8, 6)}</span>
                     </div>
-                    <div>requiresHitl: {String(serverTerms.requiresHitl)}</div>
-                    {serverTerms.nonce && <div>nonce: {serverTerms.nonce}</div>}
+                    <div style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
+                      <span className="muted">Buy</span>
+                      <span>{serverTerms.terms.assetId} on {serverTerms.terms.destChain}</span>
+                    </div>
+                    <div style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
+                      <span className="muted">Spend</span>
+                      <span className="mono">{formatUsdc7d(serverTerms.terms.amountIn7d)} USDC</span>
+                    </div>
+                    <div style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
+                      <span className="muted">Recipient</span>
+                      <span className="mono" title={serverTerms.terms.destRecipientAddress}>
+                        {shortId(serverTerms.terms.destRecipientAddress, 8, 6)}
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
+                      <span className="muted">Extra approval</span>
+                      <span>{serverTerms.requiresHitl ? "Required" : "Not required"}</span>
+                    </div>
+                    <div style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
+                      <span className="muted">Time limit</span>
+                      <span>{Math.round(serverTerms.terms.ttlSec / 60)} min</span>
+                    </div>
                     {serverTerms.expiresAtMs && (
-                      <div>expires: {new Date(serverTerms.expiresAtMs).toISOString()}</div>
+                      <div style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
+                        <span className="muted">Quote expires</span>
+                        <span>{new Date(serverTerms.expiresAtMs).toLocaleTimeString()}</span>
+                      </div>
                     )}
                   </div>
-                  {serverTerms.signingMessage && (
-                    <pre
-                      className="mono"
-                      style={{
-                        fontSize: 12,
-                        whiteSpace: "pre-wrap",
-                        wordBreak: "break-word",
-                        margin: 0,
-                      }}
-                    >
-                      {serverTerms.signingMessage}
-                    </pre>
-                  )}
                 </div>
               )}
 
@@ -953,18 +956,18 @@ export default function TerminalPage() {
                 disabled={!allowed || running}
               >
                 {running
-                  ? "Submitting intent…"
+                  ? "Submitting trade…"
                   : !wallet.apiOnline
-                    ? "API offline"
+                    ? "Service unavailable"
                     : !wallet.address
                       ? "Connect Freighter to trade"
                       : !wallet.accessToken
                         ? "Sign in to trade"
                         : !serverTerms
-                          ? "Fetch server terms"
+                          ? "Review quote"
                           : serverTerms.requiresHitl
-                            ? "Sign terms and submit"
-                            : "Submit intent"}
+                            ? "Approve & submit trade"
+                            : "Confirm & submit"}
               </button>
               {submitNote && (
                 <div className="muted mono" style={{ color: "var(--text-secondary)" }}>
@@ -1047,7 +1050,7 @@ export default function TerminalPage() {
                       <td className="mono" style={{ fontSize: 12, whiteSpace: "nowrap" }} title={intent.intentId}>
                         <div>{shortId(intent.intentId)}</div>
                         <div className="muted" style={{ fontSize: 10 }}>
-                          {intent.stellarTxHash ? `tx ${shortId(intent.stellarTxHash, 6, 4)}` : "DB only"}
+                          {intent.stellarTxHash ? `tx ${shortId(intent.stellarTxHash, 6, 4)}` : "Pending"}
                         </div>
                       </td>
                       <td style={{ whiteSpace: "nowrap" }}>
@@ -1083,10 +1086,10 @@ export default function TerminalPage() {
                   <tr>
                     <td colSpan={6} style={{ textAlign: "center", color: "var(--text-muted)", padding: 24 }}>
                       {!wallet.apiOnline
-                        ? "API offline — no live sagas loaded."
+                        ? "Service unavailable — please try again shortly."
                         : searchQuery
-                          ? `No sagas match "${searchQuery}"`
-                          : "No intents submitted yet."}
+                          ? `No trades match "${searchQuery}"`
+                          : "No trades submitted yet."}
                     </td>
                   </tr>
                 )}

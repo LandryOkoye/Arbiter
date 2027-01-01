@@ -1,5 +1,6 @@
 import { BadRequestException, Global, Injectable, Logger, Module } from "@nestjs/common";
 import type { AssetProvenance, SagaState, SignedNavSnapshot } from "@arbiter/types";
+import { describeSimulationError } from "./simulation-error";
 import {
   Account,
   Address,
@@ -202,7 +203,16 @@ export class SorobanTxService {
       .setTimeout(300)
       .build();
 
-    const prepared = await server.prepareTransaction(tx);
+    let prepared: ReturnType<typeof TransactionBuilder.fromXDR>;
+    try {
+      prepared = await server.prepareTransaction(tx);
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      this.logger.warn(
+        `Soroban simulation failed for ${params.method} on ${params.contractId}: ${raw}`,
+      );
+      throw new BadRequestException(describeSimulationError(params.method, raw));
+    }
     return {
       unsignedXdr: prepared.toXDR(),
       simulated: true,
