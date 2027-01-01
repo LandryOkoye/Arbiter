@@ -1,6 +1,7 @@
 import { Module, type OnModuleInit } from "@nestjs/common";
 import { assertNavOracleConfigured } from "./oracle/nav-oracle";
 import { OracleModule } from "./oracle/nav-feed";
+import { ComplianceModule } from "./compliance/sep8";
 import { AuthModule } from "./auth/auth.module";
 import { HealthModule } from "./health/health.module";
 import { IntentsModule } from "./intents/intents.module";
@@ -17,6 +18,7 @@ import { TreasuryModule } from "./treasury/treasury.module";
     PrismaModule,
     RealtimeModule,
     OracleModule,
+    ComplianceModule,
     SorobanTxModule,
     AuthModule,
     TreasuryModule,

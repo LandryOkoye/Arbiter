@@ -9,6 +9,15 @@ export interface AssetOracleFeeds {
   coingeckoId?: string;
 }
 
+export interface AssetStellarCompliance {
+  /** Stellar asset code (1..12 alphanumeric chars). */
+  code: string;
+  /** Stellar G... issuer account inspected for AUTH_REQUIRED / AUTH_REVOCABLE / clawback flags. */
+  issuer: string;
+  /** Optional SEP-8 regulated-asset approval server base URL. */
+  sep8ApprovalServer?: string;
+}
+
 export interface AssetConfig {
   assetId: string;
   issuer: string;
@@ -17,10 +26,12 @@ export interface AssetConfig {
   referencePrice7d: bigint;
   /** Destination-chain token decimals registered for this asset. */
   decimals: number;
-  /** M1 rejects permissioned assets until SEP-8 / AUTH_REQUIRED is implemented. */
+  /** Permissioned assets require M4 compliance checks (`ENABLE_PERMISSIONED_RWAS=true`). */
   isPermissioned: boolean;
   /** Optional live external price feeds used when `NAV_ORACLE_FEED_MODE=live`. */
   oracleFeeds?: AssetOracleFeeds;
+  /** Optional Stellar issuer flag & SEP-8 approval server configuration. */
+  stellarCompliance?: AssetStellarCompliance;
 }
 
 export const ASSET_REGISTRY: Record<string, AssetConfig> = {

@@ -23,6 +23,11 @@ import {
   verifySignedNavSnapshot,
 } from "../oracle/nav-oracle";
 import { NavFeedService } from "../oracle/nav-feed";
+import {
+  ComplianceService,
+  isPermissionedRwasEnabled,
+  type PermissionedComplianceVerdict,
+} from "../compliance/sep8";
 import type { SignedNavSnapshot } from "@arbiter/types";
 
 enum ComplianceModeDto {
@@ -75,10 +80,15 @@ export class PolicyCheckDto {
   @Min(0)
   pegDriftBps?: number;
 
-  @ApiPropertyOptional({ deprecated: true, description: "Ignored; permissioned assets are rejected in M1." })
+  @ApiPropertyOptional({ deprecated: true, description: "Ignored; permissioned assets require server-side AUTH_REQUIRED/SEP-8 verification when ENABLE_PERMISSIONED_RWAS=true." })
   @IsOptional()
   @IsBoolean()
   complianceApproved?: boolean;
+
+  @ApiPropertyOptional({ description: "Optional Stellar tx XDR submitted to SEP-8 approval server when ENABLE_PERMISSIONED_RWAS=true." })
+  @IsOptional()
+  @IsString()
+  sep8TxXdr?: string;
 }
 
 export class UpsertPolicyDto {
@@ -145,6 +155,7 @@ export class PolicyService {
     private readonly soroban: SorobanTxService,
     private readonly auth: AuthService,
     @Optional() private readonly navFeed?: NavFeedService,
+    @Optional() private readonly compliance?: ComplianceService,
   ) {}
 
   private async authenticatedCaller(accessToken?: string): Promise<string> {
@@ -225,16 +236,25 @@ export class PolicyService {
     },
     dto: PolicyCheckDto,
     preFetchedNav?: SignedNavSnapshot,
+    complianceVerdict?: PermissionedComplianceVerdict,
   ) {
+    const permissionedEnabled = isPermissionedRwasEnabled();
     const violations: string[] = [];
     const amount = BigInt(dto.amountIn7d);
     const asset = getAssetConfig(dto.assetId);
     let signedNav: SignedNavSnapshot | null = null;
     if (!asset) {
       violations.push(`Unsupported asset "${dto.assetId}"`);
-    } else if (asset.isPermissioned) {
+    } else if (asset.isPermissioned && !permissionedEnabled) {
       violations.push(`Asset "${dto.assetId}" is permissioned and unsupported in M1`);
     } else {
+      if (asset.isPermissioned) {
+        if (!complianceVerdict) {
+          violations.push(`Asset "${dto.assetId}" requires AUTH_REQUIRED / SEP-8 compliance check`);
+        } else if (!complianceVerdict.allowed) {
+          violations.push(...complianceVerdict.violations);
+        }
+      }
       signedNav = preFetchedNav ?? createSignedNavSnapshot(asset);
       const validNav = verifySignedNavSnapshot(signedNav, {
         expectedOraclePublicKeyHex: getNavOraclePublicKeyHex(),
@@ -273,7 +293,7 @@ export class PolicyService {
       }
     }
 
-    if (policy.complianceMode === "PERMISSIONED") {
+    if (policy.complianceMode === "PERMISSIONED" && !permissionedEnabled) {
       violations.push("Permissioned compliance mode is not supported in M1");
     }
 
@@ -286,6 +306,7 @@ export class PolicyService {
       violations,
       checkedAtMs: Date.now(),
       ...(signedNav ? { navSnapshot: signedNav } : {}),
+      ...(complianceVerdict ? { compliance: complianceVerdict } : {}),
     };
   }
 
@@ -323,11 +344,20 @@ export class PolicyService {
       };
     }
     const asset = getAssetConfig(dto.assetId);
+    const permissionedEnabled = isPermissionedRwasEnabled();
     const preFetchedNav =
-      asset && !asset.isPermissioned && this.navFeed
+      asset && (!asset.isPermissioned || permissionedEnabled) && this.navFeed
         ? await this.navFeed.getSignedSnapshot(asset)
         : undefined;
-    return this.evaluateAgainstPolicy(policy, dto, preFetchedNav);
+    const complianceVerdict =
+      asset && asset.isPermissioned && permissionedEnabled && this.compliance
+        ? await this.compliance.evaluatePermissionedAsset({
+            asset,
+            holderAddress: dto.ownerAddress,
+            txXdr: dto.sep8TxXdr,
+          })
+        : undefined;
+    return this.evaluateAgainstPolicy(policy, dto, preFetchedNav, complianceVerdict);
   }
 }
 
