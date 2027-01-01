@@ -68,8 +68,17 @@ export default function TreasuryPage() {
 
   const hasLiveSummary = Boolean(summary && wallet.address && wallet.apiOnline);
   const vaultContractId = summary?.vaultContractId ?? "";
+  const exchangeRateLabel = (() => {
+    if (!summary?.yieldExchangeRate12d) return null;
+    try {
+      const scaled = Number(summary.yieldExchangeRate12d) / 1e12;
+      return Number.isFinite(scaled) ? `${scaled.toFixed(4)}x` : null;
+    } catch {
+      return null;
+    }
+  })();
 
-  async function handleVaultAction(kind: "deposit" | "withdraw") {
+  async function handleVaultAction(kind: "deposit" | "withdraw" | "park") {
     setBusy(true);
     setStatus(null);
     try {
@@ -153,7 +162,10 @@ export default function TreasuryPage() {
           <span className="kpi-label">Parked in Idle Yield</span>
           <div className="kpi-row">
             <div className="kpi">{hasLiveSummary ? formatUsd(yieldParked) : "—"}</div>
-            <span className="delta-pill">{summary?.yieldSource ?? "M1 Mock"}</span>
+            <span className="delta-pill">
+              {summary?.yieldSource ?? "M1 Mock"}
+              {exchangeRateLabel ? ` · ${exchangeRateLabel}` : ""}
+            </span>
           </div>
           <span className="muted">Auto-unwinds when trade exceeds liquid</span>
         </div>
@@ -280,6 +292,15 @@ export default function TreasuryPage() {
             >
               <IconArrowUpRight size={14} />
               <span>{busy ? "Signing…" : "Withdraw USDC"}</span>
+            </button>
+            <button
+              type="button"
+              className="btn ghost"
+              disabled={busy}
+              onClick={() => void handleVaultAction("park")}
+            >
+              <IconVault size={14} />
+              <span>{busy ? "Signing…" : "Park in Yield"}</span>
             </button>
           </div>
           {status && (
