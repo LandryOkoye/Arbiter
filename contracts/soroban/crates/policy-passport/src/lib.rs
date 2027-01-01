@@ -5,7 +5,7 @@ use arbiter_common::{
     ArbiterError, ComplianceMode, HitlRecord, IntentSummary, PolicyCheckResult,
     SignedNavSnapshot,
 };
-use soroban_sdk::{contract, contractevent, contractimpl, contracttype, Address, BytesN, Env, String, Vec};
+use soroban_sdk::{contract, contractevent, contractimpl, contracttype, Address, Bytes, BytesN, Env, String, Vec};
 
 #[contracttype]
 #[derive(Clone)]
@@ -36,15 +36,36 @@ pub struct DailyVolume {
 
 #[contracttype]
 #[derive(Clone)]
+pub struct ComplianceRecord {
+    pub terms_hash: BytesN<32>,
+    pub asset_id: String,
+    pub expires_at_sec: u64,
+}
+
+#[contracttype]
+#[derive(Clone)]
+pub struct SignedComplianceAttestation {
+    pub owner: Address,
+    pub intent_id: BytesN<32>,
+    pub terms_hash: BytesN<32>,
+    pub asset_id: String,
+    pub expires_at_sec: u64,
+    pub signature: BytesN<64>,
+}
+
+#[contracttype]
+#[derive(Clone)]
 pub enum PolicyDataKey {
     Admin,
     Coordinator,
     OraclePublicKey,
+    ComplianceSignerKey,
     Policy(Address),
     Exposure(Address, String),
     DailyVol(Address),
     DelegatedAgent(Address, Address), // (owner, agent) -> expires_at_sec
     HitlApproval(Address, BytesN<32>), // Temporary: (owner, intent_id) -> terms hash
+    ComplianceApproval(Address, BytesN<32>), // Temporary: (owner, intent_id) -> ComplianceRecord
 }
 
 #[contractevent]
@@ -66,7 +87,43 @@ pub struct HitlApprovedEvent {
     pub intent_id: BytesN<32>,
 }
 
+#[contractevent]
+#[derive(Clone, Debug)]
+pub struct ComplianceApprovedEvent {
+    #[topic]
+    pub owner: Address,
+    #[topic]
+    pub intent_id: BytesN<32>,
+    pub asset_id: String,
+    pub expires_at_sec: u64,
+}
+
 const MAX_ORACLE_AGE_SEC: u64 = 300;
+const COMPLIANCE_MAGIC: &[u8; 4] = b"ARBC";
+
+/// Canonical Ed25519 attestation payload binding M4 SEP-8 / AUTH_REQUIRED approval to exact intent terms:
+/// magic "ARBC" || u8 owner_len || owner_utf8 || intent_id(32) || terms_hash(32) || u8 asset_len ||
+/// asset_utf8 || u64 BE expires_at_sec.
+pub fn encode_compliance_payload(
+    env: &Env,
+    attestation: &SignedComplianceAttestation,
+) -> Result<Bytes, ArbiterError> {
+    let owner_bytes = attestation.owner.to_string().to_bytes();
+    let asset_bytes = attestation.asset_id.to_bytes();
+    if owner_bytes.is_empty() || owner_bytes.len() > 128 || asset_bytes.is_empty() || asset_bytes.len() > 64 {
+        return Err(ArbiterError::InvalidAmount);
+    }
+    let mut out = Bytes::new(env);
+    out.extend_from_array(COMPLIANCE_MAGIC);
+    out.push_back(owner_bytes.len() as u8);
+    out.append(&owner_bytes);
+    out.append(&Bytes::from_array(env, &attestation.intent_id.to_array()));
+    out.append(&Bytes::from_array(env, &attestation.terms_hash.to_array()));
+    out.push_back(asset_bytes.len() as u8);
+    out.append(&asset_bytes);
+    out.extend_from_array(&attestation.expires_at_sec.to_be_bytes());
+    Ok(out)
+}
 
 #[contract]
 pub struct PolicyPassportContract;
@@ -141,6 +198,124 @@ impl PolicyPassportContract {
 
     pub fn get_oracle_public_key(env: Env) -> Option<BytesN<32>> {
         env.storage().instance().get(&PolicyDataKey::OraclePublicKey)
+    }
+
+    /// Admin configures the raw Ed25519 public key trusted for M4 SEP-8 / AUTH_REQUIRED compliance attestations.
+    pub fn set_compliance_signer_key(
+        env: Env,
+        signer_public_key: BytesN<32>,
+    ) -> Result<(), ArbiterError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&PolicyDataKey::Admin)
+            .ok_or(ArbiterError::NotInitialized)?;
+        admin.require_auth();
+        env.storage()
+            .instance()
+            .set(&PolicyDataKey::ComplianceSignerKey, &signer_public_key);
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    pub fn get_compliance_signer_key(env: Env) -> Option<BytesN<32>> {
+        env.storage()
+            .instance()
+            .get(&PolicyDataKey::ComplianceSignerKey)
+    }
+
+    /// Records a single-use M4 compliance attestation (SEP-8 / AUTH_REQUIRED) signed by the trusted
+    /// compliance signer. Permissionless to submit because the Ed25519 signature binds owner, intent_id,
+    /// terms_hash, asset_id, and expiry.
+    pub fn approve_compliance(
+        env: Env,
+        attestation: SignedComplianceAttestation,
+    ) -> Result<(), ArbiterError> {
+        let signer_key: BytesN<32> = env
+            .storage()
+            .instance()
+            .get(&PolicyDataKey::ComplianceSignerKey)
+            .ok_or(ArbiterError::ComplianceBlocked)?;
+        if env.ledger().timestamp() > attestation.expires_at_sec {
+            return Err(ArbiterError::IntentExpired);
+        }
+        let key = PolicyDataKey::ComplianceApproval(
+            attestation.owner.clone(),
+            attestation.intent_id.clone(),
+        );
+        if env.storage().temporary().has(&key) {
+            return Err(ArbiterError::ReplayDetected);
+        }
+        let payload = encode_compliance_payload(&env, &attestation)?;
+        env.crypto()
+            .ed25519_verify(&signer_key, &payload, &attestation.signature);
+
+        let record = ComplianceRecord {
+            terms_hash: attestation.terms_hash,
+            asset_id: attestation.asset_id.clone(),
+            expires_at_sec: attestation.expires_at_sec,
+        };
+        env.storage().temporary().set(&key, &record);
+        extend_temp_ttl(&env, &key);
+        extend_instance_ttl(&env);
+
+        ComplianceApprovedEvent {
+            owner: attestation.owner,
+            intent_id: attestation.intent_id,
+            asset_id: attestation.asset_id,
+            expires_at_sec: attestation.expires_at_sec,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    pub fn is_compliance_approved(
+        env: Env,
+        owner: Address,
+        intent_id: BytesN<32>,
+        terms_hash: BytesN<32>,
+        asset_id: String,
+    ) -> bool {
+        let key = PolicyDataKey::ComplianceApproval(owner, intent_id);
+        match env.storage().temporary().get::<_, ComplianceRecord>(&key) {
+            Some(record) => {
+                record.terms_hash == terms_hash
+                    && record.asset_id == asset_id
+                    && env.ledger().timestamp() <= record.expires_at_sec
+            }
+            None => false,
+        }
+    }
+
+    /// Coordinator-only: consumes a single-use M4 compliance attestation after validation.
+    pub fn consume_compliance(
+        env: Env,
+        owner: Address,
+        intent_id: BytesN<32>,
+        terms_hash: BytesN<32>,
+        asset_id: String,
+    ) -> Result<(), ArbiterError> {
+        let coordinator: Address = env
+            .storage()
+            .instance()
+            .get(&PolicyDataKey::Coordinator)
+            .ok_or(ArbiterError::NotInitialized)?;
+        coordinator.require_auth();
+        let key = PolicyDataKey::ComplianceApproval(owner, intent_id);
+        let record = env
+            .storage()
+            .temporary()
+            .get::<_, ComplianceRecord>(&key)
+            .ok_or(ArbiterError::ComplianceBlocked)?;
+        if record.terms_hash != terms_hash || record.asset_id != asset_id {
+            return Err(ArbiterError::ComplianceBlocked);
+        }
+        if env.ledger().timestamp() > record.expires_at_sec {
+            return Err(ArbiterError::IntentExpired);
+        }
+        env.storage().temporary().remove(&key);
+        extend_instance_ttl(&env);
+        Ok(())
     }
 
     /// Create or update a user's reusable Policy & Risk Passport.
@@ -418,8 +593,17 @@ impl PolicyPassportContract {
             };
         }
 
-        // Permissioned RWAs (SEP-8 / AUTH_REQUIRED) are out of scope for M1.
-        if policy.compliance_mode == ComplianceMode::Permissioned {
+        // M4 Permissioned RWAs require a valid, unexpired compliance attestation (SEP-8 / AUTH_REQUIRED)
+        // signed by the admin-configured ComplianceSignerKey and bound to the exact intent terms.
+        if policy.compliance_mode == ComplianceMode::Permissioned
+            && !Self::is_compliance_approved(
+                env.clone(),
+                owner.clone(),
+                intent_id.clone(),
+                summary.terms_hash.clone(),
+                summary.asset_id.clone(),
+            )
+        {
             return PolicyCheckResult {
                 allowed: false,
                 requires_hitl: false,
@@ -868,5 +1052,127 @@ mod tests {
         // Consume with owner A's key works (coordinator auth is enforced by the contract).
         client.consume_hitl(&owner_a, &intent_id, &terms_hash);
         assert!(!client.is_hitl_approved(&owner_a, &intent_id, &terms_hash));
+    }
+
+    fn signed_compliance(
+        env: &Env,
+        key: &SigningKey,
+        owner: &Address,
+        intent_id: &BytesN<32>,
+        terms_hash: &BytesN<32>,
+        asset_id: &str,
+        expires_at_sec: u64,
+    ) -> SignedComplianceAttestation {
+        let mut att = SignedComplianceAttestation {
+            owner: owner.clone(),
+            intent_id: intent_id.clone(),
+            terms_hash: terms_hash.clone(),
+            asset_id: String::from_str(env, asset_id),
+            expires_at_sec,
+            signature: BytesN::from_array(env, &[0u8; 64]),
+        };
+        let payload = encode_compliance_payload(env, &att).unwrap();
+        let mut bytes = std::vec![0u8; payload.len() as usize];
+        payload.copy_into_slice(&mut bytes);
+        let sig = key.sign(&bytes).to_bytes();
+        att.signature = BytesN::from_array(env, &sig);
+        att
+    }
+
+    #[test]
+    fn test_permissioned_m4_compliance_attestation_lifecycle() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(10_000);
+
+        let id = env.register(PolicyPassportContract, ());
+        let client = PolicyPassportContractClient::new(&env, &id);
+
+        let admin = Address::generate(&env);
+        let coordinator = Address::generate(&env);
+        let owner = Address::generate(&env);
+        let compliance_key = SigningKey::from_bytes(&[0x77u8; 32]);
+        let compliance_pub = BytesN::from_array(&env, &compliance_key.verifying_key().to_bytes());
+
+        client.init(&admin, &coordinator);
+        client.set_oracle_public_key(&test_oracle_public_key(&env));
+        client.set_policy(
+            &owner,
+            &PolicyConfig {
+                owner: owner.clone(),
+                max_exposure_per_asset_7d: 10_000_000_000,
+                max_trade_size_7d: 5_000_000_000,
+                daily_volume_cap_7d: 8_000_000_000,
+                max_slippage_bps: 100,
+                max_peg_drift_bps: 50,
+                max_oracle_age_sec: 300,
+                hitl_threshold_7d: 10_000_000_000,
+                approved_venues: vec![&env, String::from_str(&env, "mock-rwa")],
+                approved_issuers: vec![&env, String::from_str(&env, "ondo")],
+                approved_chains: vec![&env, String::from_str(&env, "base")],
+                approved_recipients: vec![&env],
+                compliance_mode: ComplianceMode::Permissioned,
+                paused: false,
+                updated_at_sec: 0,
+            },
+        );
+
+        let intent_id = BytesN::from_array(&env, &[0x11u8; 32]);
+        let terms_hash = BytesN::from_array(&env, &[0x22u8; 32]);
+        let summary = IntentSummary {
+            asset_id: String::from_str(&env, "USDY"),
+            dest_chain: String::from_str(&env, "base"),
+            dest_recipient: b32(&env, 0x33),
+            venue: String::from_str(&env, "mock-rwa"),
+            issuer: String::from_str(&env, "ondo"),
+            amount_in_7d: 1_000_000_000,
+            min_out_raw: 1_000_000,
+            max_slippage_bps: 50,
+            terms_hash: terms_hash.clone(),
+        };
+        let nav = signed_nav(&env, "USDY", 10_700_000, 10_700_000, 0, 10_000);
+
+        // Fails before compliance signer is configured.
+        let unconfigured = signed_compliance(&env, &compliance_key, &owner, &intent_id, &terms_hash, "USDY", 10_300);
+        assert!(client.try_approve_compliance(&unconfigured).is_err());
+        let blocked = client.validate_intent(&owner, &owner, &intent_id, &summary, &nav);
+        assert!(!blocked.allowed);
+        assert_eq!(blocked.error_code, ArbiterError::ComplianceBlocked as u32);
+
+        client.set_compliance_signer_key(&compliance_pub);
+        assert_eq!(client.get_compliance_signer_key(), Some(compliance_pub));
+
+        // Rejects expired attestation and tampered signature/fields.
+        let expired = signed_compliance(&env, &compliance_key, &owner, &intent_id, &terms_hash, "USDY", 9_999);
+        assert!(client.try_approve_compliance(&expired).is_err());
+
+        let mut tampered = unconfigured.clone();
+        tampered.asset_id = String::from_str(&env, "bAAPL");
+        assert!(client.try_approve_compliance(&tampered).is_err());
+
+        // Valid attestation allows permissioned validation once, rejects replay, and fails after consume.
+        client.approve_compliance(&unconfigured);
+        assert!(client.try_approve_compliance(&unconfigured).is_err());
+        assert!(!client.is_compliance_approved(&owner, &intent_id, &terms_hash, &String::from_str(&env, "bAAPL")));
+        assert!(client.is_compliance_approved(&owner, &intent_id, &terms_hash, &String::from_str(&env, "USDY")));
+
+        let ok = client.validate_intent(&owner, &owner, &intent_id, &summary, &nav);
+        assert!(ok.allowed);
+        assert_eq!(ok.error_code, 0);
+
+        client.consume_compliance(&owner, &intent_id, &terms_hash, &String::from_str(&env, "USDY"));
+        let after_consume = client.validate_intent(&owner, &owner, &intent_id, &summary, &nav);
+        assert!(!after_consume.allowed);
+        assert_eq!(after_consume.error_code, ArbiterError::ComplianceBlocked as u32);
+
+        // Unconsumed approval also stops validating once expired.
+        let intent_id_2 = BytesN::from_array(&env, &[0x44u8; 32]);
+        let att2 = signed_compliance(&env, &compliance_key, &owner, &intent_id_2, &terms_hash, "USDY", 10_050);
+        client.approve_compliance(&att2);
+        env.ledger().set_timestamp(10_051);
+        assert!(!client.is_compliance_approved(&owner, &intent_id_2, &terms_hash, &String::from_str(&env, "USDY")));
+        assert!(client
+            .try_consume_compliance(&owner, &intent_id_2, &terms_hash, &String::from_str(&env, "USDY"))
+            .is_err());
     }
 }
