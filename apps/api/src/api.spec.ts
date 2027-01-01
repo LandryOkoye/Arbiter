@@ -966,6 +966,107 @@ describe("SolversService", () => {
       vi.unstubAllEnvs();
     }
   });
+
+  it("rejects expired bids and queues CLOSE_AUCTION when a valid bid is accepted", async () => {
+    const emitBid = vi.fn();
+    const railJobUpsert = vi.fn(async ({ create }: any) => create);
+    const prisma = {
+      solver: {
+        findUnique: vi.fn(async () => ({
+          id: "solver-1",
+          label: "solver-1",
+          ownerAddress: solverOwner,
+          active: true,
+        })),
+      },
+      intent: {
+        findUnique: vi.fn(async () => ({
+          intentId: "0xintent",
+          state: "AUCTION_OPEN",
+          minOutRaw: "100",
+        })),
+      },
+      $transaction: vi.fn(async (fn: any) =>
+        fn({
+          solverBid: {
+            create: vi.fn(async ({ data }: any) => ({ id: "bid-1", ...data })),
+          },
+          railJob: { upsert: railJobUpsert },
+        }),
+      ),
+    };
+    const svc = new SolversService(
+      prisma as unknown as PrismaService,
+      { emitBid } as unknown as SagaStreamGateway,
+      { verifyToken: vi.fn(async () => ({ address: solverOwner })) } as unknown as AuthService,
+    );
+
+    await expect(
+      svc.submitBid("token", {
+        intentId: "0xintent",
+        solverLabel: "solver-1",
+        destChain: "base-sepolia",
+        promisedOutRaw: "200",
+        promisedOut7d: "200",
+        validUntilMs: String(Date.now() - 1_000),
+        signature: "sig",
+      }),
+    ).rejects.toThrow(/future/);
+
+    const bid = await svc.submitBid("token", {
+      intentId: "0xintent",
+      solverLabel: "solver-1",
+      destChain: "base-sepolia",
+      promisedOutRaw: "200",
+      promisedOut7d: "200",
+      validUntilMs: String(Date.now() + 60_000),
+      signature: "sig",
+    });
+    expect(bid.id).toBe("bid-1");
+    expect(emitBid).toHaveBeenCalledWith("0xintent", bid);
+    expect(railJobUpsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { idempotencyKey: "0xintent:close_auction" },
+        create: expect.objectContaining({ step: "CLOSE_AUCTION" }),
+      }),
+    );
+  });
+
+  it("enforces admin/owner auth on closeAuction and enqueues CLOSE_AUCTION", async () => {
+    const owner = Keypair.random().publicKey();
+    const stranger = Keypair.random().publicKey();
+    vi.stubEnv("ADMIN_ADDRESSES", admin);
+    try {
+      const upsert = vi.fn(async ({ create }: any) => create);
+      const prisma = {
+        intent: {
+          findUnique: vi.fn(async () => ({
+            intentId: "0xintent",
+            ownerAddress: owner,
+            state: "AUCTION_OPEN",
+          })),
+        },
+        railJob: { upsert },
+      };
+      const strangerSvc = new SolversService(
+        prisma as unknown as PrismaService,
+        {} as SagaStreamGateway,
+        { verifyToken: vi.fn(async () => ({ address: stranger })) } as unknown as AuthService,
+      );
+      await expect(strangerSvc.closeAuction("token", "0xintent")).rejects.toThrow(/admin or the intent owner/);
+
+      const ownerSvc = new SolversService(
+        prisma as unknown as PrismaService,
+        {} as SagaStreamGateway,
+        { verifyToken: vi.fn(async () => ({ address: owner })) } as unknown as AuthService,
+      );
+      const job = await ownerSvc.closeAuction("token", "0xintent");
+      expect(job.step).toBe("CLOSE_AUCTION");
+      expect(upsert).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });
 
 

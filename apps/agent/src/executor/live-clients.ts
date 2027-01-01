@@ -2,6 +2,7 @@ import {
   ArbiterDestRouterAbi,
   AxelarGmpBridgeAdapterAbi,
   MockERC20Abi,
+  SolverSettlementRouterAbi,
 } from "@arbiter/contracts-bindings";
 import type { SagaState } from "@arbiter/types";
 import {
@@ -224,6 +225,20 @@ export class LiveSorobanExecutor {
     ]);
   }
 
+  selectSolverAndDispatch(params: {
+    intentIdHex: string;
+    solverLabel: string;
+    promisedOutRaw: bigint;
+    expectedFillerEvm: string;
+  }) {
+    return this.invoke(this.cfg.escrowContractId, "select_solver_and_dispatch", [
+      xdr.ScVal.scvBytes(hexToBytes32(params.intentIdHex)),
+      nativeToScVal(params.solverLabel, { type: "string" }),
+      nativeToScVal(params.promisedOutRaw, { type: "i128" }),
+      xdr.ScVal.scvBytes(evmAddressToBytes32(params.expectedFillerEvm)),
+    ]);
+  }
+
   dispatchDirectRoute(intentIdHex: string) {
     return this.invoke(this.cfg.escrowContractId, "dispatch_direct_route", [
       xdr.ScVal.scvBytes(hexToBytes32(intentIdHex)),
@@ -372,6 +387,7 @@ export interface EvmExecutorConfig {
   privateKey: string;
   messageTransmitterV2: Hex;
   destRouter?: Hex;
+  solverRouter?: Hex;
   usdcAddress?: Hex;
   venueAdapter?: Hex;
   nativeGasValueWei?: bigint;
@@ -415,6 +431,10 @@ export class LiveBaseSepoliaExecutor {
 
   get venueAdapter(): Hex | undefined {
     return this.cfg.venueAdapter;
+  }
+
+  get solverRouter(): Hex | undefined {
+    return this.cfg.solverRouter;
   }
 
   get nativeGasValueWei(): bigint {
@@ -520,6 +540,121 @@ export class LiveBaseSepoliaExecutor {
           }
         } catch {
           // not a FillExecuted log
+        }
+      }
+      if (!messageId) {
+        try {
+          const ev = decodeEventLog({
+            abi: AxelarGmpBridgeAdapterAbi,
+            data: log.data,
+            topics: log.topics,
+          });
+          if (ev.eventName === "FillProofDispatched") {
+            const args = ev.args as { messageId: Hex; payloadHash: Hex };
+            messageId = args.messageId;
+            fillProofHash = fillProofHash ?? args.payloadHash;
+            continue;
+          }
+        } catch {
+          // not a FillProofDispatched log
+        }
+      }
+      if (!fillProofPayloadHex) {
+        try {
+          const ev = decodeEventLog({
+            abi: AXELAR_GATEWAY_CONTRACT_CALL_ABI,
+            data: log.data,
+            topics: log.topics,
+          });
+          if (ev.eventName === "ContractCall") {
+            const args = ev.args as { payload: Hex; payloadHash: Hex };
+            if (args.payload.length === 490) {
+              fillProofPayloadHex = args.payload;
+              fillProofHash = fillProofHash ?? args.payloadHash;
+            }
+          }
+        } catch {
+          // not an Axelar ContractCall log
+        }
+      }
+    }
+
+    return {
+      txHash: hash,
+      messageId,
+      fillProofHash,
+      fillProofPayloadHex,
+      realizedOutRaw,
+      realizedOut7d,
+      dustRaw,
+    };
+  }
+
+  async fillIntentAsSolver(params: {
+    intentId: Hex;
+    recipient: Hex;
+    tokenOut: Hex;
+    amountIn6d: bigint;
+    amountOutRaw: bigint;
+    minOutRaw: bigint;
+    deadlineSec: bigint;
+    nativeGasValueWei?: bigint;
+  }): Promise<SwapAndProveResult> {
+    if (!this.cfg.solverRouter) {
+      throw new Error("EVM_SOLVER_ROUTER_ADDRESS not configured in .env");
+    }
+
+    await this.ensureAllowance(params.tokenOut, this.cfg.solverRouter, params.amountOutRaw);
+
+    const hash = await this.walletClient.writeContract({
+      address: this.cfg.solverRouter,
+      abi: SolverSettlementRouterAbi,
+      functionName: "fillIntent",
+      args: [
+        {
+          intentId: params.intentId,
+          recipient: params.recipient,
+          tokenOut: params.tokenOut,
+          amountIn6d: params.amountIn6d,
+          amountOutRaw: params.amountOutRaw,
+          minOutRaw: params.minOutRaw,
+          deadlineSec: params.deadlineSec,
+        },
+      ],
+      value: params.nativeGasValueWei ?? this.cfg.nativeGasValueWei ?? 0n,
+    });
+    const receipt = await this.publicClient.waitForTransactionReceipt({ hash });
+
+    let messageId: Hex | null = null;
+    let fillProofHash: Hex | null = null;
+    let fillProofPayloadHex: Hex | null = null;
+    let realizedOutRaw: string | null = null;
+    let realizedOut7d: string | null = null;
+    let dustRaw: string | null = null;
+
+    for (const log of receipt.logs) {
+      if (!realizedOutRaw) {
+        try {
+          const ev = decodeEventLog({
+            abi: SolverSettlementRouterAbi,
+            data: log.data,
+            topics: log.topics,
+          });
+          if (ev.eventName === "SolverFillExecuted") {
+            const args = ev.args as {
+              amountOutRaw: bigint;
+              normalizedOut7d: bigint;
+              dustRaw: bigint;
+              payloadHash: Hex;
+            };
+            realizedOutRaw = args.amountOutRaw.toString();
+            realizedOut7d = args.normalizedOut7d.toString();
+            dustRaw = args.dustRaw.toString();
+            fillProofHash = args.payloadHash;
+            continue;
+          }
+        } catch {
+          // not a SolverFillExecuted log
         }
       }
       if (!messageId) {
