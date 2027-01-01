@@ -153,6 +153,7 @@ export class SorobanTxService {
   async readVaultBalances(ownerAddress: string): Promise<{
     liquidUsdc7d: string;
     parkedYieldUsdc7d: string;
+    yieldExchangeRate12d?: string;
   }> {
     const vaultId = process.env.SOROBAN_TREASURY_VAULT_ID;
     const yieldId = process.env.SOROBAN_YIELD_ADAPTER_ID;
@@ -163,6 +164,7 @@ export class SorobanTxService {
     const server = this.getServer();
     let liquid = "0";
     let parked = "0";
+    let yieldExchangeRate12d: string | undefined;
 
     try {
       const account = await server.getAccount(ownerAddress);
@@ -200,9 +202,32 @@ export class SorobanTxService {
       } catch (err) {
         this.logger.warn(`Failed to read yield balance for ${ownerAddress}: ${(err as Error).message}`);
       }
+
+      if (process.env.SOROBAN_BLEND_POOL_ID) {
+        try {
+          const account = await server.getAccount(ownerAddress);
+          const tx = new TransactionBuilder(account, {
+            fee: "100",
+            networkPassphrase: this.networkPassphrase,
+          })
+            .addOperation(new Contract(yieldId).call("exchange_rate_12d"))
+            .setTimeout(30)
+            .build();
+          const sim = await server.simulateTransaction(tx);
+          if (rpc.Api.isSimulationSuccess(sim) && sim.result?.retval) {
+            yieldExchangeRate12d = String(scValToNative(sim.result.retval));
+          }
+        } catch {
+          // Optional view present on yield-adapter-blend; omitted on yield-adapter-mock.
+        }
+      }
     }
 
-    return { liquidUsdc7d: liquid, parkedYieldUsdc7d: parked };
+    return {
+      liquidUsdc7d: liquid,
+      parkedYieldUsdc7d: parked,
+      ...(yieldExchangeRate12d ? { yieldExchangeRate12d } : {}),
+    };
   }
 
   async readIntentState(
@@ -286,6 +311,25 @@ export class SorobanTxService {
     });
     return {
       action: kind,
+      contract: "treasury-vault",
+      targetContractId: contractId,
+      address,
+      amount7d,
+      networkPassphrase: this.networkPassphrase,
+      ...prepared,
+    };
+  }
+
+  async buildParkYieldTx(address: string, amount7d: string) {
+    const contractId = process.env.SOROBAN_TREASURY_VAULT_ID ?? "";
+    const prepared = await this.prepareContractCall({
+      sourceAddress: address,
+      contractId,
+      method: "park_idle_yield",
+      args: [Address.fromString(address).toScVal(), nativeToScVal(BigInt(amount7d), { type: "i128" })],
+    });
+    return {
+      action: "park_idle_yield",
       contract: "treasury-vault",
       targetContractId: contractId,
       address,

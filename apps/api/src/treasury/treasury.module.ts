@@ -70,22 +70,34 @@ export class TreasuryService {
     ]);
 
     const escrowed7d = openEscrows.reduce((acc, i) => acc + BigInt(i.amountIn7d), 0n);
+    const yieldSource =
+      process.env.SOROBAN_YIELD_ADAPTER_LABEL?.trim() ||
+      (process.env.SOROBAN_BLEND_POOL_ID ? "blend-v2" : "yield-adapter-mock (M1)");
     return {
       address,
       liquidUsdc7d: balances.liquidUsdc7d,
       parkedYieldUsdc7d: balances.parkedYieldUsdc7d,
       escrowedUsdc7d: escrowed7d.toString(),
       openEscrowsCount: openEscrows.length,
-      yieldSource: "yield-adapter-mock (M1)",
+      yieldSource,
+      ...(balances.yieldExchangeRate12d ? { yieldExchangeRate12d: balances.yieldExchangeRate12d } : {}),
       supportsMuxedW: true,
       vaultContractId: process.env.SOROBAN_TREASURY_VAULT_ID ?? "",
+      yieldAdapterContractId: process.env.SOROBAN_YIELD_ADAPTER_ID ?? "",
     };
   }
 
-  async buildUnsignedTx(accessToken: string | undefined, kind: "deposit" | "withdraw", dto: TreasuryTxDto) {
+  async buildUnsignedTx(
+    accessToken: string | undefined,
+    kind: "deposit" | "withdraw" | "park",
+    dto: TreasuryTxDto,
+  ) {
     const caller = await this.authenticatedCaller(accessToken);
     if (dto.address !== caller) {
       throw new UnauthorizedException("Owners can only transact for themselves");
+    }
+    if (kind === "park") {
+      return this.soroban.buildParkYieldTx(dto.address, dto.amount7d);
     }
     return this.soroban.buildVaultTx(kind, dto.address, dto.amount7d);
   }
@@ -117,6 +129,11 @@ export class TreasuryController {
   @Post("tx/withdraw")
   withdraw(@Body() dto: TreasuryTxDto, @Headers("authorization") accessToken?: string) {
     return this.treasury.buildUnsignedTx(accessToken, "withdraw", dto);
+  }
+
+  @Post("tx/park")
+  park(@Body() dto: TreasuryTxDto, @Headers("authorization") accessToken?: string) {
+    return this.treasury.buildUnsignedTx(accessToken, "park", dto);
   }
 
   @Post("tx/submit")
