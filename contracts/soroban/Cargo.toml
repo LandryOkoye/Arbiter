@@ -4,6 +4,7 @@ members = [
     "crates/arbiter-common",
     "crates/policy-passport",
     "crates/yield-adapter-mock",
+    "crates/yield-adapter-blend",
     "crates/treasury-vault",
     "crates/clearing-ledger",
     "crates/messaging-adapter",

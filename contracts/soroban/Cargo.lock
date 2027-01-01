@@ -2245,6 +2245,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "yield-adapter-blend"
+version = "0.1.0"
+dependencies = [
+ "arbiter-common",
+ "soroban-sdk",
+]
+
+[[package]]
 name = "yield-adapter-mock"
 version = "0.1.0"
 dependencies = [
