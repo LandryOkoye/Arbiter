@@ -1,7 +1,8 @@
-import { BadRequestException, Injectable, Logger, Module, Global } from "@nestjs/common";
+import { BadRequestException, Global, Injectable, Logger, Module } from "@nestjs/common";
 import type { AssetProvenance, SagaState, SignedNavSnapshot } from "@arbiter/types";
 import { describeSimulationError } from "./simulation-error";
 import {
+  Account,
   Address,
   Contract,
   MuxedAccount,
@@ -98,12 +99,70 @@ export class SorobanTxService {
     return process.env.STELLAR_RPC_URL ?? "https://soroban-testnet.stellar.org";
   }
 
+  get horizonUrl() {
+    return (process.env.STELLAR_HORIZON_URL ?? "https://horizon-testnet.stellar.org").replace(
+      /\/+$/,
+      "",
+    );
+  }
+
   get networkPassphrase() {
     return process.env.STELLAR_NETWORK_PASSPHRASE ?? "Test SDF Network ; September 2015";
   }
 
   private getServer() {
     return new rpc.Server(this.rpcUrl, { allowHttp: this.rpcUrl.startsWith("http://") });
+  }
+
+  /**
+   * Loads account sequence from Soroban RPC with brief retry and Horizon fallback
+   * to tolerate intermittent Soroban RPC "Account not found" lag on funded accounts.
+   */
+  async loadAccountWithFallback(
+    address: string,
+    server: Pick<rpc.Server, "getAccount"> = this.getServer(),
+    fetchImpl: typeof fetch = fetch,
+  ): Promise<Account> {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await server.getAccount(address);
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/account not found|fetch failed|timeout|503|502|429/i.test(msg)) {
+          throw err;
+        }
+        if (attempt === 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 350));
+        }
+      }
+    }
+
+    try {
+      const res = await fetchImpl(`${this.horizonUrl}/accounts/${address}`, {
+        headers: { Accept: "application/json" },
+      });
+      if (res.status === 404) {
+        throw new BadRequestException(
+          `Stellar account ${address} was not found on ${this.horizonUrl}. Switch Freighter to Testnet or fund this account via Friendbot.`,
+        );
+      }
+      if (res.ok) {
+        const body = (await res.json()) as { sequence?: string };
+        if (body.sequence) {
+          this.logger.warn(
+            `Soroban RPC getAccount flaked for ${address}; recovered sequence from Horizon`,
+          );
+          return new Account(address, body.sequence);
+        }
+      }
+    } catch (err) {
+      if (err instanceof BadRequestException) throw err;
+    }
+
+    const msg = lastErr instanceof Error ? lastErr.message : String(lastErr);
+    throw new BadRequestException(`Failed to load Stellar account ${address}: ${msg}`);
   }
 
   private toMuxedScVal(address: string): xdr.ScVal {
@@ -133,7 +192,7 @@ export class SorobanTxService {
 
     const txSource = this.toTxSource(params.sourceAddress);
     const server = this.getServer();
-    const account = await server.getAccount(txSource);
+    const account = await this.loadAccountWithFallback(txSource, server);
     const contract = new Contract(params.contractId);
 
     const tx = new TransactionBuilder(account, {
@@ -177,7 +236,7 @@ export class SorobanTxService {
     let yieldExchangeRate12d: string | undefined;
 
     try {
-      const account = await server.getAccount(ownerAddress);
+      const account = await this.loadAccountWithFallback(ownerAddress, server);
       const tx = new TransactionBuilder(account, {
         fee: "100",
         networkPassphrase: this.networkPassphrase,
@@ -195,7 +254,7 @@ export class SorobanTxService {
 
     if (yieldId) {
       try {
-        const account = await server.getAccount(ownerAddress);
+        const account = await this.loadAccountWithFallback(ownerAddress, server);
         const tx = new TransactionBuilder(account, {
           fee: "100",
           networkPassphrase: this.networkPassphrase,
@@ -215,7 +274,7 @@ export class SorobanTxService {
 
       if (process.env.SOROBAN_BLEND_POOL_ID) {
         try {
-          const account = await server.getAccount(ownerAddress);
+          const account = await this.loadAccountWithFallback(ownerAddress, server);
           const tx = new TransactionBuilder(account, {
             fee: "100",
             networkPassphrase: this.networkPassphrase,
@@ -250,7 +309,7 @@ export class SorobanTxService {
     }
 
     const server = this.getServer();
-    const account = await server.getAccount(this.toTxSource(sourceAddress));
+    const account = await this.loadAccountWithFallback(this.toTxSource(sourceAddress), server);
     const tx = new TransactionBuilder(account, {
       fee: "100",
       networkPassphrase: this.networkPassphrase,
