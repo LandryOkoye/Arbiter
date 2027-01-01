@@ -22,6 +22,20 @@ pub trait PolicyInterface {
     ) -> PolicyCheckResult;
     fn is_hitl_approved(env: Env, owner: Address, intent_id: BytesN<32>, terms_hash: BytesN<32>) -> bool;
     fn consume_hitl(env: Env, owner: Address, intent_id: BytesN<32>, terms_hash: BytesN<32>) -> Result<(), ArbiterError>;
+    fn is_compliance_approved(
+        env: Env,
+        owner: Address,
+        intent_id: BytesN<32>,
+        terms_hash: BytesN<32>,
+        asset_id: String,
+    ) -> bool;
+    fn consume_compliance(
+        env: Env,
+        owner: Address,
+        intent_id: BytesN<32>,
+        terms_hash: BytesN<32>,
+        asset_id: String,
+    ) -> Result<(), ArbiterError>;
     fn record_commitment(
         env: Env,
         owner: Address,
@@ -720,6 +734,22 @@ impl IntentEscrowContract {
             {
             } else {
                 return Err(ArbiterError::HitlNotApproved);
+            }
+        }
+        if policy.is_compliance_approved(
+            &params.owner,
+            &params.intent_id,
+            &terms_hash,
+            &params.asset_id,
+        ) {
+            if let Ok(Ok(())) = policy.try_consume_compliance(
+                &params.owner,
+                &params.intent_id,
+                &terms_hash,
+                &params.asset_id,
+            ) {
+            } else {
+                return Err(ArbiterError::ComplianceBlocked);
             }
         }
 
@@ -2375,5 +2405,65 @@ mod tests {
         let non_canonical = BytesN::from_array(&f.env, &[0xffu8; 32]);
         assert!(f.escrow.try_set_solver_router_evm(&non_canonical).is_err());
         assert!(f.escrow.try_set_dest_router_evm(&non_canonical).is_err());
+    }
+
+    #[test]
+    fn test_permissioned_intent_consumes_compliance_attestation_once() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use policy_passport::{encode_compliance_payload, SignedComplianceAttestation};
+
+        let f = setup();
+        let compliance_key = SigningKey::from_bytes(&[0x77u8; 32]);
+        let compliance_pub = BytesN::from_array(&f.env, &compliance_key.verifying_key().to_bytes());
+        f.policy.set_compliance_signer_key(&compliance_pub);
+
+        let mut cfg = f.policy.get_policy(&f.owner).unwrap();
+        cfg.compliance_mode = arbiter_common::ComplianceMode::Permissioned;
+        f.policy.set_policy(&f.owner, &cfg);
+
+        let params = make_params(&f.env, &f.owner, 50, 1_000_000_000);
+        // Blocked without compliance attestation.
+        assert!(f.escrow.try_create_intent(&params).is_err());
+
+        let terms_hash = compute_terms_hash(
+            &f.env,
+            &params.owner,
+            &params.asset_id,
+            &params.dest_chain,
+            &params.dest_recipient,
+            &params.amount_in_7d,
+            &params.min_out_raw,
+            &params.ttl_sec,
+            &params.auction_duration_sec,
+        );
+        let mut att = SignedComplianceAttestation {
+            owner: f.owner.clone(),
+            intent_id: params.intent_id.clone(),
+            terms_hash: terms_hash.clone(),
+            asset_id: params.asset_id.clone(),
+            expires_at_sec: f.env.ledger().timestamp() + 300,
+            signature: BytesN::from_array(&f.env, &[0u8; 64]),
+        };
+        let payload = encode_compliance_payload(&f.env, &att).unwrap();
+        let mut bytes = std::vec![0u8; payload.len() as usize];
+        payload.copy_into_slice(&mut bytes);
+        att.signature = BytesN::from_array(&f.env, &compliance_key.sign(&bytes).to_bytes());
+
+        f.policy.approve_compliance(&att);
+        assert!(f.policy.is_compliance_approved(
+            &f.owner,
+            &params.intent_id,
+            &terms_hash,
+            &params.asset_id,
+        ));
+
+        f.escrow.create_intent(&params);
+        // Single-use attestation is atomically consumed during create_intent.
+        assert!(!f.policy.is_compliance_approved(
+            &f.owner,
+            &params.intent_id,
+            &terms_hash,
+            &params.asset_id,
+        ));
     }
 }
