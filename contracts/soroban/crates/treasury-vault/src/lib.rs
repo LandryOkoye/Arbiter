@@ -154,6 +154,20 @@ impl TreasuryVaultContract {
         Ok(())
     }
 
+    pub fn set_coordinator(env: Env, coordinator: Address) -> Result<(), ArbiterError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&VaultDataKey::Admin)
+            .ok_or(ArbiterError::NotInitialized)?;
+        admin.require_auth();
+        env.storage()
+            .instance()
+            .set(&VaultDataKey::Coordinator, &coordinator);
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
     pub fn set_parity(env: Env, parity: ParityConfig) -> Result<(), ArbiterError> {
         let admin: Address = env
             .storage()
@@ -559,5 +573,12 @@ mod tests {
         let refunded = vault.refund_escrow(&intent_id);
         assert_eq!(refunded, 600_000_000);
         assert_eq!(vault.balance(&mux), 600_000_000);
+
+        let next_coord = Address::generate(&env);
+        vault.set_coordinator(&next_coord);
+        let stored_coord: Address = env.as_contract(&vault_id, || {
+            env.storage().instance().get(&VaultDataKey::Coordinator).unwrap()
+        });
+        assert_eq!(stored_coord, next_coord);
     }
 }

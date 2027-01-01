@@ -391,6 +391,21 @@ contract ArbiterEvmTest is Test {
         vm.stopPrank();
     }
 
+    function test_SolverRouterSetMessageBridge() public {
+        address nextBridge = address(0xBEEF);
+        vm.prank(owner);
+        solverRouter.setMessageBridge(nextBridge);
+        assertEq(address(solverRouter.messageBridge()), nextBridge);
+
+        vm.prank(owner);
+        vm.expectRevert(ParityGuard.ZeroAddress.selector);
+        solverRouter.setMessageBridge(address(0));
+
+        vm.prank(user);
+        vm.expectRevert(ParityGuard.Unauthorized.selector);
+        solverRouter.setMessageBridge(address(bridge));
+    }
+
     function testFuzz_DecimalNormRoundTrip(uint128 amount18d) public pure {
         (uint256 a7, uint256 dust) = DecimalNorm.normalize18To7(uint256(amount18d));
         (uint256 back18,) = DecimalNorm.normalize7To18(a7);

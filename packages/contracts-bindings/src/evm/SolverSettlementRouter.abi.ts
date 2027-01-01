@@ -322,6 +322,19 @@ export const SolverSettlementRouterAbi = [
   },
   {
     "type": "function",
+    "name": "setMessageBridge",
+    "inputs": [
+      {
+        "name": "nextBridge",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
     "name": "setParity",
     "inputs": [
       {
@@ -420,6 +433,19 @@ export const SolverSettlementRouterAbi = [
         "type": "bool",
         "indexed": false,
         "internalType": "bool"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
+    "name": "MessageBridgeUpdated",
+    "inputs": [
+      {
+        "name": "messageBridge",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
       }
     ],
     "anonymous": false

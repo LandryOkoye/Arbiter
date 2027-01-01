@@ -32,6 +32,7 @@ contract SolverSettlementRouter is ParityGuard {
 
     event SolverUpdated(address indexed solver, bool allowed);
     event TokenDecimalsUpdated(address indexed token, uint8 decimals);
+    event MessageBridgeUpdated(address indexed messageBridge);
     event SolverFillExecuted(
         bytes32 indexed intentId,
         address indexed solver,
@@ -64,6 +65,12 @@ contract SolverSettlementRouter is ParityGuard {
     function setTokenDecimals(address token, uint8 decimals_) external onlyOwner {
         tokenDecimals[token] = decimals_;
         emit TokenDecimalsUpdated(token, decimals_);
+    }
+
+    function setMessageBridge(address nextBridge) external onlyOwner {
+        if (nextBridge == address(0)) revert ZeroAddress();
+        messageBridge = IMessageBridge(nextBridge);
+        emit MessageBridgeUpdated(nextBridge);
     }
 
     struct SolverFillParams {
