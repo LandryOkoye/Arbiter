@@ -96,8 +96,37 @@ export interface TreasurySummaryResponse {
   escrowedUsdc7d: string;
   openEscrowsCount: number;
   yieldSource: string;
+  yieldExchangeRate12d?: string;
   supportsMuxedW?: boolean;
   vaultContractId?: string;
+  yieldAdapterContractId?: string;
+}
+
+export interface ApiNavSnapshotEnvelope {
+  snapshot: {
+    assetId: string;
+    referencePrice7d: string;
+    spotPrice7d: string;
+    pegDriftBps: number;
+    observedAtMs: number;
+    source: string;
+  };
+  mode: "live" | "registry";
+  cached: boolean;
+  referenceSource: string;
+  spotSource: string;
+  referenceUpdatedAtMs: number | null;
+  spotUpdatedAtMs: number | null;
+}
+
+export interface ApiIssuerFlagsReport {
+  issuer: string;
+  authRequired: boolean;
+  authRevocable: boolean;
+  authImmutable: boolean;
+  authClawbackEnabled: boolean;
+  horizonUrl: string;
+  observedAtMs: number;
 }
 
 export interface UnsignedTxResponse {

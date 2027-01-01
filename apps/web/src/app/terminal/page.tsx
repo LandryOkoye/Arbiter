@@ -27,6 +27,7 @@ import {
   shortId,
   usdcTo7d,
   type ApiIntent,
+  type ApiNavSnapshotEnvelope,
   type ApiPolicyMirror,
   type TreasurySummaryResponse,
   type UnsignedTxResponse,
@@ -166,6 +167,7 @@ export default function TerminalPage() {
   const [intents, setIntents] = useState<ApiIntent[]>([]);
   const [treasury, setTreasury] = useState<TreasurySummaryResponse | null>(null);
   const [policy, setPolicy] = useState<ApiPolicyMirror | null>(null);
+  const [navFeeds, setNavFeeds] = useState<Record<string, ApiNavSnapshotEnvelope>>({});
   const [loadingData, setLoadingData] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -183,6 +185,7 @@ export default function TerminalPage() {
       setIntents([]);
       setTreasury(null);
       setPolicy(null);
+      setNavFeeds({});
       setLoadError(null);
       return;
     }
@@ -192,7 +195,7 @@ export default function TerminalPage() {
       const intentPath = wallet.address
         ? `/v1/intents?owner=${encodeURIComponent(wallet.address)}`
         : "/v1/intents";
-      const [intentRows, treasuryRes, policyRes] = await Promise.all([
+      const [intentRows, treasuryRes, policyRes, navRows] = await Promise.all([
         apiFetch<ApiIntent[]>(intentPath),
         wallet.address
           ? apiFetch<TreasurySummaryResponse>(`/v1/treasury/${wallet.address}`).catch(() => null)
@@ -200,10 +203,14 @@ export default function TerminalPage() {
         wallet.address
           ? apiFetch<ApiPolicyMirror | null>(`/v1/policy/${wallet.address}`).catch(() => null)
           : Promise.resolve(null),
+        apiFetch<ApiNavSnapshotEnvelope[]>("/v1/oracle/nav").catch(() => []),
       ]);
       setIntents(intentRows);
       setTreasury(treasuryRes);
       setPolicy(policyRes);
+      const navMap: Record<string, ApiNavSnapshotEnvelope> = {};
+      for (const env of navRows) navMap[env.snapshot.assetId] = env;
+      setNavFeeds(navMap);
     } catch (err) {
       setLoadError((err as Error).message);
     } finally {
@@ -230,7 +237,14 @@ export default function TerminalPage() {
   }, [asset, amount, slippage, destRecipient, wallet.address]);
 
   const assetCfg = getAssetConfig(asset);
-  const refPrice = assetCfg ? Number(assetCfg.referencePrice7d) / 1e7 : 200;
+  const liveNav = navFeeds[asset] ?? null;
+  const activeRefPrice7d =
+    serverTerms?.navSnapshot?.referencePrice7d ??
+    liveNav?.snapshot.referencePrice7d ??
+    (assetCfg ? assetCfg.referencePrice7d.toString() : "2000000000");
+  const refPrice = Number(activeRefPrice7d) / 1e7;
+  const activePegDriftBps =
+    serverTerms?.navSnapshot?.pegDriftBps ?? liveNav?.snapshot.pegDriftBps ?? 0;
 
   let amountIn7d = "0";
   let amountParseError: string | null = null;
@@ -737,10 +751,17 @@ export default function TerminalPage() {
         <section ref={composerRef} className="card">
           <div className="card-head">
             <h2>Agent composer</h2>
-            <ProvenanceBadge
-              provenance="CANONICAL"
-              pegDriftBps={serverTerms?.navSnapshot?.pegDriftBps ?? 0}
-            />
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              {liveNav && (
+                <span className="mono muted" style={{ fontSize: 11 }}>
+                  NAV {formatUsd(refPrice)} · {liveNav.mode === "live" ? "Live" : "Registry"} ({liveNav.referenceSource})
+                </span>
+              )}
+              <ProvenanceBadge
+                provenance="CANONICAL"
+                pegDriftBps={activePegDriftBps}
+              />
+            </div>
           </div>
 
           <div style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>

@@ -7,6 +7,7 @@ import {
   apiFetch,
   authHeaders,
   usdcTo7d,
+  type ApiIssuerFlagsReport,
   type ApiPolicyMirror,
   type UnsignedTxResponse,
 } from "@/lib/api";
@@ -45,6 +46,32 @@ export default function PolicyPage() {
   const [saved, setSaved] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [issuerInput, setIssuerInput] = useState(
+    "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+  );
+  const [issuerFlags, setIssuerFlags] = useState<ApiIssuerFlagsReport | null>(null);
+  const [issuerError, setIssuerError] = useState<string | null>(null);
+  const [checkingIssuer, setCheckingIssuer] = useState(false);
+
+  async function inspectIssuer() {
+    setCheckingIssuer(true);
+    setIssuerError(null);
+    setIssuerFlags(null);
+    try {
+      if (!wallet.apiOnline) {
+        throw new Error("API is offline — start @arbiter/api to query Horizon issuer flags.");
+      }
+      const trimmed = issuerInput.trim();
+      const report = await apiFetch<ApiIssuerFlagsReport>(
+        `/v1/compliance/issuer/${encodeURIComponent(trimmed)}`,
+      );
+      setIssuerFlags(report);
+    } catch (err) {
+      setIssuerError((err as Error).message);
+    } finally {
+      setCheckingIssuer(false);
+    }
+  }
 
   const loadPolicy = useCallback(async () => {
     if (!wallet.address || !wallet.apiOnline) {
@@ -273,7 +300,7 @@ export default function PolicyPage() {
               }}
             >
               <option value="PERMISSIONLESS">Permissionless RWAs (M1 Active)</option>
-              <option value="PERMISSIONED">Permissioned · AUTH_REQUIRED / SEP-8 (M4 Planned)</option>
+              <option value="PERMISSIONED">Permissioned · AUTH_REQUIRED / SEP-8 (M4 Opt-In)</option>
             </select>
           </div>
           <div className="field">
@@ -397,6 +424,67 @@ export default function PolicyPage() {
           </div>
         </section>
       </div>
+
+      <section className="card">
+        <div className="card-head">
+          <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
+            <IconShield size={16} style={{ color: "var(--ember)" }} />
+            <h2>M4 Stellar Issuer Compliance Inspector</h2>
+          </div>
+          <span className="mono muted" style={{ fontSize: 11 }}>
+            GET /v1/compliance/issuer
+          </span>
+        </div>
+        <p className="muted" style={{ margin: "0 0 14px", lineHeight: 1.5 }}>
+          Inspect live Horizon issuer authorization flags (<span className="mono">AUTH_REQUIRED</span>,{" "}
+          <span className="mono">AUTH_REVOCABLE</span>, <span className="mono">AUTH_IMMUTABLE</span>,{" "}
+          <span className="mono">AUTH_CLAWBACK_ENABLED</span>) before enabling permissioned RWA flows.
+        </p>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <input
+            className="input mono"
+            style={{ flex: 1, minWidth: 280 }}
+            value={issuerInput}
+            onChange={(e) => setIssuerInput(e.target.value)}
+            placeholder="G... Stellar issuer address"
+            aria-label="Stellar issuer address"
+          />
+          <button
+            type="button"
+            className="btn"
+            disabled={checkingIssuer || !issuerInput.trim()}
+            onClick={() => void inspectIssuer()}
+          >
+            <IconRefresh size={13} />
+            <span>{checkingIssuer ? "Inspecting…" : "Inspect Flags"}</span>
+          </button>
+        </div>
+        {issuerError && (
+          <div className="t-wallet-error" role="alert" style={{ marginTop: 12 }}>
+            {issuerError}
+          </div>
+        )}
+        {issuerFlags && (
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 14 }}>
+            <span className={`pill ${issuerFlags.authRequired ? "warn" : "ok"}`}>
+              <span className="pill-dot" />
+              AUTH_REQUIRED: {issuerFlags.authRequired ? "ON" : "OFF"}
+            </span>
+            <span className={`pill ${issuerFlags.authRevocable ? "warn" : ""}`}>
+              <span className="pill-dot" />
+              AUTH_REVOCABLE: {issuerFlags.authRevocable ? "ON" : "OFF"}
+            </span>
+            <span className={`pill ${issuerFlags.authImmutable ? "ok" : ""}`}>
+              <span className="pill-dot" />
+              AUTH_IMMUTABLE: {issuerFlags.authImmutable ? "ON" : "OFF"}
+            </span>
+            <span className={`pill ${issuerFlags.authClawbackEnabled ? "bad" : ""}`}>
+              <span className="pill-dot" />
+              CLAWBACK: {issuerFlags.authClawbackEnabled ? "ON" : "OFF"}
+            </span>
+          </div>
+        )}
+      </section>
     </>
   );
 }
